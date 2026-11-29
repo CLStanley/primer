@@ -3777,6 +3777,62 @@ fn primer_project_forget(cx: &mut Context) {
 }
 
 /// Pick a previously visited Git repository or manually added directory.
+/// Local project picker transition. Remote lifecycle remains unchanged for now.
+fn local_project_session_picker(editor: &mut helix_view::Editor, compositor: &mut crate::compositor::Compositor, project: crate::projects::Project) {
+    use crate::projects::{sessions::{ProjectIdentity, SessionStore}, workspace};
+    if editor.active_project_root.as_ref() == Some(&project.root) { return; }
+    let result = (|| -> anyhow::Result<_> {
+        let path = SessionStore::default_path()?;
+        let store = SessionStore::read(&path)?;
+        let identity = ProjectIdentity::Local { root: project.root.clone() };
+        Ok((path, store.get(&identity).cloned()))
+    })();
+    let (path, incoming) = match result {
+        Ok(value) => value,
+        Err(error) => { editor.set_error(format!("Could not read project sessions: {error}")); return; }
+    };
+    let outgoing = editor.active_project_root.clone();
+    let mut options = Vec::new();
+    for save in if outgoing.is_some() { vec![true, false] } else { vec![false] } {
+        for restore in if incoming.is_some() { vec![true, false] } else { vec![false] } {
+            let label = match (outgoing.is_some(), save, restore) {
+                (true, true, true) => "Save workspace and restore session",
+                (true, true, false) => "Save workspace and start fresh",
+                (true, false, true) => "Keep previous snapshot and restore session",
+                (true, false, false) => "Keep previous snapshot and start fresh",
+                (false, _, true) => "Restore session",
+                (false, _, false) => "Start fresh",
+            };
+            options.push((label, save, restore));
+        }
+    }
+    options.push(("Cancel", false, false));
+    let title = format!("Open Project · {}", project.name);
+    let picker = Picker::new(
+        [PickerColumn::new("Choice", |option: &(&'static str, bool, bool), _| option.0.into())],
+        0, options, (),
+        move |cx, option: &(&'static str, bool, bool), _| {
+            if option.0 == "Cancel" { return; }
+            if cx.editor.active_project_root != outgoing {
+                cx.editor.set_error("Active project changed; retry the transition");
+                return;
+            }
+            let identity = outgoing.as_ref().map(|root| ProjectIdentity::Local { root: root.clone() });
+            let previous = identity.as_ref().zip(outgoing.as_deref());
+            let target = if option.2 { incoming.as_ref().map(|snapshot| (snapshot, project.root.as_path())) } else { None };
+            match workspace::transition(cx.editor, previous, option.1, target, &path) {
+                Ok(()) => {
+                    cx.editor.active_project_root = Some(project.root.clone());
+                    cx.editor.active_project_name = Some(project.name.clone());
+                    cx.editor.set_status(format!("Active project: {}", project.name));
+                }
+                Err(error) => cx.editor.set_error(format!("Project transition failed: {error:#}")),
+            }
+        },
+    ).with_title(title);
+    compositor.push(Box::new(overlaid(picker)));
+}
+
 fn primer_project_picker(cx: &mut Context) {
     cx.callback.push(Box::new(|compositor, cx| open_project_picker(compositor, cx, false)));
 }
@@ -3853,7 +3909,16 @@ fn open_project_picker(compositor: &mut crate::compositor::Compositor, cx: &mut 
             cx.editor.set_error(format!("Could not update recent projects: {error}"));
             return;
         }
-        // Switching project context leaves unrelated buffers and terminals intact.
+        if !connected {
+            let project = project.clone();
+            cx.jobs.callback(async move {
+                Ok(Callback::EditorCompositor(Box::new(move |editor, compositor| {
+                    local_project_session_picker(editor, compositor, project);
+                })))
+            });
+            return;
+        }
+        // Remote project context remains unchanged until SSH lifecycle integration.
         cx.editor.active_project_root = Some(project.root.clone());
         cx.editor.active_project_name = Some(project.name.clone());
         cx.editor.set_status(format!("Active project: {} · Space f f to browse files", project.name));
