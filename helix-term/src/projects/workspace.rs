@@ -47,6 +47,7 @@ pub fn prepare_clean_workspace(editor: &mut Editor, root: Option<&Path>) -> Resu
     for buffer in buffers {
         editor.close_document(buffer.id, false)
             .map_err(|error| match error {
+                helix_view::editor::CloseError::SaveError(error) => error.context("Closing workspace buffer"),
                 helix_view::editor::CloseError::DoesNotExist => anyhow!("Workspace buffer no longer exists"),
                 helix_view::editor::CloseError::BufferModified(name) => anyhow!("Workspace buffer has unsaved changes: {name}"),
             })?;
