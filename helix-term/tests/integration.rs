@@ -77,4 +77,54 @@ mod test {
         assert_eq!(restored.layout, saved.layout);
         Ok(())
     }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn project_workspace_transition() -> anyhow::Result<()> {
+        use helix_term::projects::{sessions::{capture, ProjectIdentity, SessionStore}, workspace::{inventory, transition, BufferKind}};
+        use helix_view::editor::Action;
+        use helix_core::Transaction;
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::create_dir(&a)?;
+        std::fs::create_dir(&b)?;
+        let file_a = a.join("a.txt");
+        let file_b = b.join("b.txt");
+        std::fs::write(&file_a, "first\n")?;
+        std::fs::write(&file_b, "second\n")?;
+        let identity_a = ProjectIdentity::Local { root: a.clone() };
+        let identity_b = ProjectIdentity::Local { root: b.clone() };
+        let store = root.join("sessions.json");
+        let mut app = AppBuilder::new().with_file(&file_a, None).build()?;
+        let id_a = app.editor.tree.get(app.editor.tree.focus).doc;
+        let id_b = app.editor.open(&file_b, Action::VerticalSplit)?;
+        let incoming = capture(&app.editor, identity_b, &b)?;
+        let buffers = inventory(&app.editor, Some(&a));
+        assert!(buffers.iter().any(|buffer| buffer.id == id_a && buffer.kind == BufferKind::ProjectFile));
+        assert!(buffers.iter().any(|buffer| buffer.id == id_b && buffer.kind == BufferKind::ExternalFile));
+        app.editor.terminal_documents.insert(id_b);
+        assert!(inventory(&app.editor, Some(&a)).iter().any(|buffer| buffer.id == id_b && buffer.kind == BufferKind::Terminal));
+        assert!(transition(&mut app.editor, Some((&identity_a, &a)), true, Some((&incoming, &b)), &store).is_err());
+        assert!(!store.exists());
+        app.editor.terminal_documents.remove(&id_b);
+        let mut invalid = incoming.clone();
+        invalid.documents[0].path = b.join("missing.txt");
+        assert!(transition(&mut app.editor, Some((&identity_a, &a)), true, Some((&invalid, &b)), &store).is_err());
+        assert_eq!(app.editor.tree.views().count(), 2);
+        assert!(!store.exists());
+        transition(&mut app.editor, Some((&identity_a, &a)), true, Some((&incoming, &b)), &store)?;
+        assert!(app.editor.document_by_path(&file_a).is_none());
+        assert!(app.editor.document_by_path(&file_b).is_some());
+        assert_eq!(app.editor.tree.views().count(), 1);
+        assert!(SessionStore::read(&store)?.get(&identity_a).is_some());
+        let view = app.editor.tree.focus;
+        let id = app.editor.tree.get(view).doc;
+        let doc = app.editor.document_mut(id).unwrap();
+        let change = Transaction::change(doc.text(), [(0, 0, Some("unsaved ".into()))].into_iter());
+        doc.apply(&change, view);
+        assert!(transition(&mut app.editor, None, false, None, &store).is_err());
+        assert!(app.editor.document(id).unwrap().is_modified());
+        Ok(())
+    }
+
 }
