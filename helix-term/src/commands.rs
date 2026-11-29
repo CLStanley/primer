@@ -3675,6 +3675,18 @@ fn primer_project_register_picker(directory: PathBuf, change_remote: bool) -> an
         })();
         match result {
             Ok(project) => {
+                match typed::remote_project_context() {
+                    Ok(None) => {
+                        cx.jobs.callback(async move {
+                            Ok(Callback::EditorCompositor(Box::new(move |editor, compositor| {
+                                local_project_session_picker(editor, compositor, project);
+                            })))
+                        });
+                        return;
+                    }
+                    Err(error) => { cx.editor.set_error(error.to_string()); return; }
+                    Ok(Some(_)) => {}
+                }
                 cx.editor.active_project_root = Some(project.root.clone());
                 cx.editor.active_project_name = Some(project.name.clone());
                 cx.editor.set_status(format!("Active project: {}", project.name));
@@ -3696,14 +3708,38 @@ fn primer_project_register(cx: &mut Context) {
     }
 }
 
-/// Clear project scoping without closing or modifying any buffers.
+/// Clear local project context through the same guarded workspace transition.
 fn primer_project_clear(cx: &mut Context) {
-    if cx.editor.active_project_root.take().is_some() {
-        cx.editor.active_project_name = None;
-        cx.editor.set_status("Project context cleared");
-    } else {
+    let Some(root) = cx.editor.active_project_root.clone() else {
         cx.editor.set_status("No active project to clear");
+        return;
+    };
+    match typed::remote_project_context() {
+        Ok(Some(_)) => {
+            cx.editor.active_project_root = None;
+            cx.editor.active_project_name = None;
+            cx.editor.set_status("Project context cleared");
+            return;
+        }
+        Err(error) => { cx.editor.set_error(error.to_string()); return; }
+        Ok(None) => {}
     }
+    let name = cx.editor.active_project_name.clone().unwrap_or_else(|| root.display().to_string());
+    cx.push_layer(Box::new(ui::workspace_dialog::WorkspaceDialog::leaving_only(name, move |editor, save, _| {
+        use crate::projects::{sessions::{ProjectIdentity, SessionStore}, workspace};
+        let result = (|| -> anyhow::Result<()> {
+            anyhow::ensure!(editor.active_project_root.as_ref() == Some(&root), "Active project changed; retry");
+            let identity = ProjectIdentity::Local { root: root.clone() };
+            workspace::transition(editor, Some((&identity, &root)), save, None, &SessionStore::default_path()?)?;
+            editor.active_project_root = None;
+            editor.active_project_name = None;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => editor.set_status("Project context cleared"),
+            Err(error) => editor.set_error(format!("Project transition failed: {error:#}")),
+        }
+    })));
 }
 
 /// Choose any remembered project to forget, regardless of active context.
