@@ -46,7 +46,10 @@ pub fn prepare_clean_workspace(editor: &mut Editor, root: Option<&Path>) -> Resu
     ensure!(!buffers.iter().any(|buffer| buffer.kind == BufferKind::Terminal), "Workspace contains live terminals");
     for buffer in buffers {
         editor.close_document(buffer.id, false)
-            .map_err(|error| anyhow!("Closing workspace buffer: {error:?}"))?;
+            .map_err(|error| match error {
+                helix_view::editor::CloseError::DoesNotExist => anyhow!("Workspace buffer no longer exists"),
+                helix_view::editor::CloseError::BufferModified(name) => anyhow!("Workspace buffer has unsaved changes: {name}"),
+            })?;
     }
     // Closing the last document creates a scratch buffer. Collapse any remaining
     // scratch views without closing the final view.
