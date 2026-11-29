@@ -1,5 +1,5 @@
 use crate::compositor::{Component, Context, Event, EventResult};
-use helix_view::{graphics::Rect, keyboard::KeyCode, editor::UiBorderStyle};
+use helix_view::{graphics::Rect, keyboard::{KeyCode, KeyModifiers}, editor::UiBorderStyle};
 use tui::{buffer::Buffer, widgets::{Block, BorderType, Widget}};
 
 const ID: &str = "primer-workspace-transition";
@@ -48,8 +48,9 @@ impl Component for WorkspaceDialog {
                     if let Some(confirm) = confirm { confirm(cx.editor, save, restore); }
                 })));
             }
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => self.focus = (self.focus + fields.len() - 1) % fields.len(),
             KeyCode::Tab | KeyCode::Down => self.focus = (self.focus + 1) % fields.len(),
-            KeyCode::BackTab | KeyCode::Up => self.focus = (self.focus + fields.len() - 1) % fields.len(),
+            KeyCode::Up => self.focus = (self.focus + fields.len() - 1) % fields.len(),
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => match field {
                 0 => self.save = !self.save,
                 1 => self.restore = !self.restore,
