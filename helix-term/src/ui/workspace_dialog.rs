@@ -7,7 +7,7 @@ type Confirm = Box<dyn FnOnce(&mut helix_view::Editor, bool, bool)>;
 
 pub struct WorkspaceDialog {
     leaving: Option<String>,
-    opening: String,
+    opening: Option<String>,
     has_snapshot: bool,
     save: bool,
     restore: bool,
@@ -18,8 +18,12 @@ pub struct WorkspaceDialog {
 impl WorkspaceDialog {
     pub fn new(leaving: Option<String>, opening: String, has_snapshot: bool,
         confirm: impl FnOnce(&mut helix_view::Editor, bool, bool) + 'static) -> Self {
-        Self { save: leaving.is_some(), restore: has_snapshot, leaving, opening,
+        Self { save: leaving.is_some(), restore: has_snapshot, leaving, opening: Some(opening),
             has_snapshot, focus: 0, confirm: Some(Box::new(confirm)) }
+    }
+
+    pub fn leaving_only(leaving: String, confirm: impl FnOnce(&mut helix_view::Editor, bool, bool) + 'static) -> Self {
+        Self { leaving: Some(leaving), opening: None, has_snapshot: false, save: true, restore: false, focus: 0, confirm: Some(Box::new(confirm)) }
     }
 
     fn fields(&self) -> Vec<u8> {
@@ -64,7 +68,7 @@ impl Component for WorkspaceDialog {
     }
 
     fn render(&mut self, area: Rect, surface: &mut Buffer, cx: &mut Context) {
-        let height = 8 + if self.leaving.is_some() { 5 } else { 0 } + if self.has_snapshot { 3 } else { 0 };
+        let height = (if self.opening.is_some() { 8 } else { 6 }) + if self.leaving.is_some() { 5 } else { 0 } + if self.has_snapshot { 3 } else { 0 };
         let width = area.width.saturating_sub(4).min(72);
         if width < 24 || area.height < height { return; }
         let popup = Rect::new(area.x + (area.width - width) / 2,
@@ -76,7 +80,7 @@ impl Component for WorkspaceDialog {
             UiBorderStyle::Rounded => BorderType::Rounded,
             UiBorderStyle::Double => BorderType::Double,
         };
-        Block::bordered().title(" Switch Project ").border_type(border)
+        Block::bordered().title(if self.opening.is_some() { " Switch Project " } else { " Clear Project " }).border_type(border)
             .border_style(theme.get("ui.window")).render(popup, surface);
         let field = self.fields()[self.focus];
         let mut y = popup.y + 1;
@@ -95,7 +99,8 @@ impl Component for WorkspaceDialog {
             line(&format!("{} Keep previous saved workspace", if !self.save { "(*)" } else { "( )" }), if field == 0 && !self.save { selected } else { normal });
             line(&rule, "ui.window");
         }
-        line(&format!("Opening: {}", self.opening), "ui.text.focus");
+        if let Some(opening) = &self.opening {
+        line(&format!("Opening: {opening}"), "ui.text.focus");
         if self.has_snapshot {
             line("How should this workspace be opened?", normal);
             line(&format!("{} Restore saved workspace", if self.restore { "(*)" } else { "( )" }), if field == 1 && self.restore { selected } else { normal });
@@ -104,7 +109,8 @@ impl Component for WorkspaceDialog {
             line("Start with an empty workspace", normal);
         }
         line(&rule, "ui.window");
-        line("  Switch Project", if field == 2 { selected } else { normal });
+        }
+        line(if self.opening.is_some() { "  Switch Project" } else { "  Clear Project" }, if field == 2 { selected } else { normal });
         line("  Cancel", if field == 3 { selected } else { normal });
         line("Tab: Next   Left/Right: Choose   Enter: Confirm", normal);
     }
