@@ -3792,45 +3792,33 @@ fn local_project_session_picker(editor: &mut helix_view::Editor, compositor: &mu
         Err(error) => { editor.set_error(format!("Could not read project sessions: {error}")); return; }
     };
     let outgoing = editor.active_project_root.clone();
-    let mut options = Vec::new();
-    for save in if outgoing.is_some() { vec![true, false] } else { vec![false] } {
-        for restore in if incoming.is_some() { vec![true, false] } else { vec![false] } {
-            let label = match (outgoing.is_some(), save, restore) {
-                (true, true, true) => "Save workspace and restore session",
-                (true, true, false) => "Save workspace and start fresh",
-                (true, false, true) => "Keep previous snapshot and restore session",
-                (true, false, false) => "Keep previous snapshot and start fresh",
-                (false, _, true) => "Restore session",
-                (false, _, false) => "Start fresh",
-            };
-            options.push((label, save, restore));
-        }
-    }
-    options.push(("Cancel", false, false));
-    let title = format!("Open Project · {}", project.name);
-    let picker = Picker::new(
-        [PickerColumn::new("Choice", |option: &(&'static str, bool, bool), _| option.0.into())],
-        0, options, (),
-        move |cx, option: &(&'static str, bool, bool), _| {
-            if option.0 == "Cancel" { return; }
-            if cx.editor.active_project_root != outgoing {
-                cx.editor.set_error("Active project changed; retry the transition");
+    let leaving = editor.active_project_name.clone().or_else(|| outgoing.as_ref().map(|root| root.display().to_string()));
+    let opening = project.name.clone();
+    let has_snapshot = incoming.is_some();
+    let skip = outgoing.is_none() && !has_snapshot && editor.write_count == 0
+        && editor.documents().all(|doc| doc.path().is_none() && !doc.is_modified() && !editor.terminal_documents.contains(&doc.id()));
+    let confirm = move |editor: &mut helix_view::Editor, save: bool, restore: bool| {
+            if editor.active_project_root != outgoing {
+                editor.set_error("Active project changed; retry the transition");
                 return;
             }
             let identity = outgoing.as_ref().map(|root| ProjectIdentity::Local { root: root.clone() });
             let previous = identity.as_ref().zip(outgoing.as_deref());
-            let target = if option.2 { incoming.as_ref().map(|snapshot| (snapshot, project.root.as_path())) } else { None };
-            match workspace::transition(cx.editor, previous, option.1, target, &path) {
+            let target = if restore { incoming.as_ref().map(|snapshot| (snapshot, project.root.as_path())) } else { None };
+            match workspace::transition(editor, previous, save, target, &path) {
                 Ok(()) => {
-                    cx.editor.active_project_root = Some(project.root.clone());
-                    cx.editor.active_project_name = Some(project.name.clone());
-                    cx.editor.set_status(format!("Active project: {}", project.name));
+                    editor.active_project_root = Some(project.root.clone());
+                    editor.active_project_name = Some(project.name.clone());
+                    editor.set_status(format!("Active project: {}", project.name));
                 }
-                Err(error) => cx.editor.set_error(format!("Project transition failed: {error:#}")),
+                Err(error) => editor.set_error(format!("Project transition failed: {error:#}")),
             }
-        },
-    ).with_title(title);
-    compositor.push(Box::new(overlaid(picker)));
+    };
+    if skip {
+        confirm(editor, false, false);
+    } else {
+        compositor.push(Box::new(crate::ui::workspace_dialog::WorkspaceDialog::new(leaving, opening, has_snapshot, confirm)));
+    }
 }
 
 fn primer_project_picker(cx: &mut Context) {
