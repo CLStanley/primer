@@ -175,44 +175,7 @@ pub fn capture(
     Ok(WorkspaceSnapshot { project, documents, active_document, layout })
 }
 
-/// Restore file-backed buffers additively. Never close existing documents.
-/// Resolve all paths before opening any buffers; reject paths outside the project.
-pub fn restore(
-    editor: &mut helix_view::Editor,
-    snapshot: &WorkspaceSnapshot,
-    mounted_root: &Path,
-) -> Result<()> {
-    use helix_view::{editor::Action, view::ViewPosition};
-    use helix_core::{Range, Selection};
-    let root = match &snapshot.project {
-        ProjectIdentity::Local { root } | ProjectIdentity::Remote { root, .. } => root,
-    };
-    anyhow::ensure!(root.is_absolute() && mounted_root.is_absolute(), "Project roots must be absolute");
-    anyhow::ensure!(snapshot.active_document.is_none_or(|index| index < snapshot.documents.len()), "Invalid active document index");
-    let canonical_root = fs::canonicalize(mounted_root)?;
-    let paths = snapshot.documents.iter().map(|doc| -> Result<PathBuf> {
-        let relative = doc.path.strip_prefix(root).context("Session document outside project")?;
-        anyhow::ensure!(relative.components().all(|part| matches!(part, std::path::Component::Normal(_))), "Invalid session document path");
-        let path = fs::canonicalize(canonical_root.join(relative))?;
-        anyhow::ensure!(path.starts_with(&canonical_root) && path.is_file(), "Session document outside project or not a file");
-        Ok(path)
-    }).collect::<Result<Vec<_>>>()?;
-    fn apply_state(editor: &mut helix_view::Editor, id: helix_view::DocumentId, view_id: helix_view::ViewId, saved: &DocumentSnapshot) {
-        if let Some(doc) = editor.document_mut(id) {
-            let len = doc.text().len_chars();
-            let selection = if saved.ranges.is_empty() {
-                Selection::point(saved.cursor.min(len))
-            } else {
-                Selection::new(saved.ranges.iter().map(|&(anchor, head)| Range::new(anchor.min(len), head.min(len))).collect(),
-                    saved.primary.min(saved.ranges.len() - 1))
-            };
-            doc.set_selection(view_id, selection);
-            doc.set_view_offset(view_id, ViewPosition { anchor: saved.scroll.min(len),
-                horizontal_offset: saved.horizontal_offset, vertical_offset: saved.vertical_offset });
-        }
-    }
-
-    fn validate_layout(layout: &PaneLayout, documents: &[DocumentSnapshot], depth: usize) -> Result<usize> {
+fn validate_layout(layout: &PaneLayout, documents: &[DocumentSnapshot], depth: usize) -> Result<usize> {
         anyhow::ensure!(depth <= 64, "Session layout is too deeply nested");
         match layout {
             PaneLayout::Pane { document, focused } => {
@@ -230,8 +193,53 @@ pub fn restore(
         }
     }
 
+/// Validate the incoming snapshot without changing the editor.
+pub fn validate(snapshot: &WorkspaceSnapshot, mounted_root: &Path) -> Result<Vec<PathBuf>> {
+    let root = match &snapshot.project {
+        ProjectIdentity::Local { root } | ProjectIdentity::Remote { root, .. } => root,
+    };
+    anyhow::ensure!(root.is_absolute() && mounted_root.is_absolute(), "Project roots must be absolute");
+    anyhow::ensure!(snapshot.active_document.is_none_or(|index| index < snapshot.documents.len()), "Invalid active document index");
+    let canonical_root = fs::canonicalize(mounted_root)?;
+    let paths = snapshot.documents.iter().map(|doc| -> Result<PathBuf> {
+        let relative = doc.path.strip_prefix(root).context("Session document outside project")?;
+        anyhow::ensure!(relative.components().all(|part| matches!(part, std::path::Component::Normal(_))), "Invalid session document path");
+        let path = fs::canonicalize(canonical_root.join(relative))?;
+        anyhow::ensure!(path.starts_with(&canonical_root) && path.is_file(), "Session document outside project or not a file");
+        Ok(path)
+    }).collect::<Result<Vec<_>>>()?;
     if let Some(layout) = &snapshot.layout {
         anyhow::ensure!(validate_layout(layout, &snapshot.documents, 0)? <= 1, "Multiple focused session panes");
+    }
+    Ok(paths)
+}
+
+/// Restore file-backed buffers additively. Never close existing documents.
+/// Resolve all paths before opening any buffers; reject paths outside the project.
+pub fn restore(
+    editor: &mut helix_view::Editor,
+    snapshot: &WorkspaceSnapshot,
+    mounted_root: &Path,
+) -> Result<()> {
+    use helix_view::{editor::Action, view::ViewPosition};
+    use helix_core::{Range, Selection};
+    let paths = validate(snapshot, mounted_root)?;
+    fn apply_state(editor: &mut helix_view::Editor, id: helix_view::DocumentId, view_id: helix_view::ViewId, saved: &DocumentSnapshot) {
+        if let Some(doc) = editor.document_mut(id) {
+            let len = doc.text().len_chars();
+            let selection = if saved.ranges.is_empty() {
+                Selection::point(saved.cursor.min(len))
+            } else {
+                Selection::new(saved.ranges.iter().map(|&(anchor, head)| Range::new(anchor.min(len), head.min(len))).collect(),
+                    saved.primary.min(saved.ranges.len() - 1))
+            };
+            doc.set_selection(view_id, selection);
+            doc.set_view_offset(view_id, ViewPosition { anchor: saved.scroll.min(len),
+                horizontal_offset: saved.horizontal_offset, vertical_offset: saved.vertical_offset });
+        }
+    }
+
+    if snapshot.layout.is_some() {
         anyhow::ensure!(editor.tree.views().count() <= 1, "Restore requires an empty or single-pane workspace");
     }
 
