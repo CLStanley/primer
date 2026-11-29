@@ -2,6 +2,7 @@
 //! No project marker or per-repository configuration is required.
 pub mod registry;
 pub mod sessions;
+pub mod workspace;
 
 use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
