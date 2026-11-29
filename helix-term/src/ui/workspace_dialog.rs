@@ -1,0 +1,110 @@
+use crate::compositor::{Component, Context, Event, EventResult};
+use helix_view::{graphics::Rect, keyboard::KeyCode, editor::UiBorderStyle};
+use tui::{buffer::Buffer, widgets::{Block, BorderType, Widget}};
+
+const ID: &str = "primer-workspace-transition";
+type Confirm = Box<dyn FnOnce(&mut helix_view::Editor, bool, bool)>;
+
+pub struct WorkspaceDialog {
+    leaving: Option<String>,
+    opening: String,
+    has_snapshot: bool,
+    save: bool,
+    restore: bool,
+    focus: usize,
+    confirm: Option<Confirm>,
+}
+
+impl WorkspaceDialog {
+    pub fn new(leaving: Option<String>, opening: String, has_snapshot: bool,
+        confirm: impl FnOnce(&mut helix_view::Editor, bool, bool) + 'static) -> Self {
+        Self { save: leaving.is_some(), restore: has_snapshot, leaving, opening,
+            has_snapshot, focus: 0, confirm: Some(Box::new(confirm)) }
+    }
+
+    fn fields(&self) -> Vec<u8> {
+        let mut fields = Vec::new();
+        if self.leaving.is_some() { fields.push(0); }
+        if self.has_snapshot { fields.push(1); }
+        fields.extend([2, 3]);
+        fields
+    }
+}
+
+impl Component for WorkspaceDialog {
+    fn id(&self) -> Option<&'static str> { Some(ID) }
+
+    fn handle_event(&mut self, event: &Event, _: &mut Context) -> EventResult {
+        let Event::Key(key) = event else { return EventResult::Consumed(None); };
+        let fields = self.fields();
+        let field = fields[self.focus];
+        match key.code {
+            KeyCode::Esc => return EventResult::Consumed(Some(Box::new(|compositor, _| { compositor.remove(ID); }))),
+            KeyCode::Enter => {
+                let confirm = if field == 3 { None } else { self.confirm.take() };
+                let (save, restore) = (self.save, self.restore);
+                return EventResult::Consumed(Some(Box::new(move |compositor, cx| {
+                    compositor.remove(ID);
+                    if let Some(confirm) = confirm { confirm(cx.editor, save, restore); }
+                })));
+            }
+            KeyCode::Tab | KeyCode::Down => self.focus = (self.focus + 1) % fields.len(),
+            KeyCode::BackTab | KeyCode::Up => self.focus = (self.focus + fields.len() - 1) % fields.len(),
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => match field {
+                0 => self.save = !self.save,
+                1 => self.restore = !self.restore,
+                2 => self.focus = fields.len() - 1,
+                3 => self.focus = fields.len() - 2,
+                _ => {}
+            },
+            _ => {}
+        }
+        EventResult::Consumed(None)
+    }
+
+    fn render(&mut self, area: Rect, surface: &mut Buffer, cx: &mut Context) {
+        let height = 8 + if self.leaving.is_some() { 5 } else { 0 } + if self.has_snapshot { 3 } else { 0 };
+        let width = area.width.saturating_sub(4).min(72);
+        if width < 24 || area.height < height { return; }
+        let popup = Rect::new(area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2, width, height);
+        let theme = &cx.editor.theme;
+        surface.clear_with(popup, theme.get("ui.background"));
+        let border = match cx.editor.config().border_style {
+            UiBorderStyle::Square => BorderType::Plain,
+            UiBorderStyle::Rounded => BorderType::Rounded,
+            UiBorderStyle::Double => BorderType::Double,
+        };
+        Block::bordered().title(" Switch Project ").border_type(border)
+            .border_style(theme.get("ui.window")).render(popup, surface);
+        let field = self.fields()[self.focus];
+        let mut y = popup.y + 1;
+        let mut line = |text: &str, style: &str| {
+            let text: String = text.chars().take(width.saturating_sub(4) as usize).collect();
+            surface.set_string(popup.x + 2, y, &text, theme.get(style));
+            y += 1;
+        };
+        let normal = "ui.text";
+        let selected = "ui.menu.selected";
+        let rule = "─".repeat(width.saturating_sub(4) as usize);
+        if let Some(name) = &self.leaving {
+            line(&format!("Leaving: {name}"), "ui.text.focus");
+            line("What should happen to the current workspace?", normal);
+            line(&format!("{} Save current workspace", if self.save { "(*)" } else { "( )" }), if field == 0 && self.save { selected } else { normal });
+            line(&format!("{} Keep previous saved workspace", if !self.save { "(*)" } else { "( )" }), if field == 0 && !self.save { selected } else { normal });
+            line(&rule, "ui.window");
+        }
+        line(&format!("Opening: {}", self.opening), "ui.text.focus");
+        if self.has_snapshot {
+            line("How should this workspace be opened?", normal);
+            line(&format!("{} Restore saved workspace", if self.restore { "(*)" } else { "( )" }), if field == 1 && self.restore { selected } else { normal });
+            line(&format!("{} Start with an empty workspace", if !self.restore { "(*)" } else { "( )" }), if field == 1 && !self.restore { selected } else { normal });
+        } else {
+            line("Start with an empty workspace", normal);
+        }
+        line(&rule, "ui.window");
+        line("  Switch Project", if field == 2 { selected } else { normal });
+        line("  Cancel", if field == 3 { selected } else { normal });
+        line("Tab: Next   Left/Right: Choose   Enter: Confirm", normal);
+    }
+}
