@@ -141,12 +141,15 @@ pub fn transition_with_terminals(
             return Err(anyhow!("Could not detach terminal buffer"));
         }
     }
-    let result = prepare_clean_workspace(editor, root).and_then(|()| {
-        if let Some((snapshot, mounted_root)) = incoming {
-            sessions::restore(editor, snapshot, mounted_root)?;
-        }
-        Ok(())
-    });
-    compositor.restore_parked_terminals(editor, if result.is_ok() { target_owner } else { owner });
-    result
+    if let Err(error) = prepare_clean_workspace(editor, root) {
+        compositor.restore_parked_terminals(editor, owner);
+        return Err(error);
+    }
+    let restored = compositor.restore_parked_terminals(editor, target_owner);
+    if let Some((snapshot, mounted_root)) = incoming {
+        sessions::restore_with_terminals(editor, snapshot, mounted_root, &restored)?;
+    } else if let Some(&id) = restored.first() {
+        editor.switch(id, helix_view::editor::Action::Replace);
+    }
+    Ok(())
 }
