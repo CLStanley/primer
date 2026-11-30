@@ -566,6 +566,7 @@ impl Component for TerminalView {
                                                 | "command_palette"
                                                 | "buffer_picker"
                                                 | "primer_buffer_new"
+                                                | "primer_project_picker"
                                                 | "primer_agenda"
                                                 | "primer_terminal"
                                                 | "primer_terminal_hsplit"
