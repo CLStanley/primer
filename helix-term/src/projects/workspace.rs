@@ -145,11 +145,20 @@ pub fn transition_with_terminals(
         compositor.restore_parked_terminals(editor, owner);
         return Err(error);
     }
-    let restored = compositor.restore_parked_terminals(editor, target_owner);
     if let Some((snapshot, mounted_root)) = incoming {
-        sessions::restore_with_terminals(editor, snapshot, mounted_root, &restored)?;
-    } else if let Some(&id) = restored.first() {
-        editor.switch(id, helix_view::editor::Action::Replace);
+        let parked = compositor.parked_terminal_ids(target_owner);
+        sessions::restore_ordered(editor, snapshot, mounted_root, parked.len(), |editor, index| {
+            let id = editor.new_file(helix_view::editor::Action::Load);
+            let name = compositor.reattach_terminal(parked[index], id)?;
+            editor.terminal_documents.insert(id);
+            editor.terminal_names.insert(id, name);
+            Some(id)
+        })?;
+    } else {
+        let restored = compositor.restore_parked_terminals(editor, target_owner);
+        if let Some(&id) = restored.first() {
+            editor.switch(id, helix_view::editor::Action::Replace);
+        }
     }
     Ok(())
 }
