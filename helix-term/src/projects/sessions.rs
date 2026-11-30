@@ -33,6 +33,7 @@ pub struct DocumentSnapshot {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum PaneLayout {
     Pane { document: DocumentSnapshot, focused: bool },
+    Terminal { index: usize, focused: bool },
     Group { horizontal: bool, children: Vec<PaneLayout> },
 }
 
@@ -143,6 +144,10 @@ pub fn capture(
         match tree {
             SplitTree::Pane(id) => {
                 let view = editor.tree.get(id);
+                if editor.terminal_documents.contains(&view.doc) {
+                    let index = editor.documents().filter(|doc| editor.terminal_documents.contains(&doc.id())).position(|doc| doc.id() == view.doc)?;
+                    return Some(PaneLayout::Terminal { index, focused: editor.tree.focus == id });
+                }
                 let doc = editor.document(view.doc)?;
                 let relative = doc.path()?.strip_prefix(mounted_root).ok()?;
                 let selection = doc.selection(id);
@@ -182,6 +187,7 @@ fn validate_layout(layout: &PaneLayout, documents: &[DocumentSnapshot], depth: u
                 anyhow::ensure!(documents.iter().any(|doc| doc.path == document.path), "Pane document missing from session");
                 Ok(usize::from(*focused))
             }
+            PaneLayout::Terminal { focused, .. } => Ok(usize::from(*focused)),
             PaneLayout::Group { children, .. } => {
                 anyhow::ensure!(children.len() >= 2, "Invalid session split group");
                 let mut focused = 0;
@@ -221,6 +227,15 @@ pub fn restore(
     snapshot: &WorkspaceSnapshot,
     mounted_root: &Path,
 ) -> Result<()> {
+    restore_with_terminals(editor, snapshot, mounted_root, &[])
+}
+
+pub fn restore_with_terminals(
+    editor: &mut helix_view::Editor,
+    snapshot: &WorkspaceSnapshot,
+    mounted_root: &Path,
+    terminals: &[helix_view::DocumentId],
+) -> Result<()> {
     use helix_view::{editor::Action, view::ViewPosition};
     use helix_core::{Range, Selection};
     let paths = validate(snapshot, mounted_root)?;
@@ -256,10 +271,11 @@ pub fn restore(
         }
     }
 
-    fn first_document(layout: &PaneLayout) -> &Path {
+    fn first_document(layout: &PaneLayout, ids: &std::collections::BTreeMap<PathBuf, helix_view::DocumentId>, terminals: &[helix_view::DocumentId]) -> helix_view::DocumentId {
         match layout {
-            PaneLayout::Pane { document, .. } => &document.path,
-            PaneLayout::Group { children, .. } => first_document(&children[0]),
+            PaneLayout::Pane { document, .. } => ids[&document.path],
+            PaneLayout::Terminal { index, .. } => terminals[*index],
+            PaneLayout::Group { children, .. } => first_document(&children[0], ids, terminals),
         }
     }
 
@@ -267,6 +283,7 @@ pub fn restore(
         editor: &mut helix_view::Editor,
         layout: &PaneLayout,
         ids: &std::collections::BTreeMap<PathBuf, helix_view::DocumentId>,
+        terminals: &[helix_view::DocumentId],
         view: helix_view::ViewId,
         focused: &mut Option<helix_view::ViewId>,
     ) {
@@ -277,16 +294,20 @@ pub fn restore(
                 editor.switch(id, Action::Replace);
                 if *is_focused { *focused = Some(view); }
             }
+            PaneLayout::Terminal { index, focused: is_focused } => {
+                editor.switch(terminals[*index], Action::Replace);
+                if *is_focused { *focused = Some(view); }
+            }
             PaneLayout::Group { horizontal, children } => {
                 let mut views = vec![view];
                 // Create siblings before nesting their descendants.
                 for child in &children[1..] {
                     let action = if *horizontal { Action::HorizontalSplit } else { Action::VerticalSplit };
-                    editor.switch(ids[first_document(child)], action);
+                    editor.switch(first_document(child, ids, terminals), action);
                     views.push(editor.tree.focus);
                 }
                 for (child, view) in children.iter().zip(views) {
-                    rebuild(editor, child, ids, view, focused);
+                    rebuild(editor, child, ids, terminals, view, focused);
                 }
             }
         }
@@ -300,16 +321,28 @@ pub fn restore(
                     apply_state(editor, id, view, document);
                 }
             }
+            PaneLayout::Terminal { .. } => { views.next(); }
             PaneLayout::Group { children, .. } => {
                 for child in children { restore_pane_state(editor, child, views); }
             }
         }
     }
 
-    if let Some(layout) = &snapshot.layout {
+    fn available_layout(layout: &PaneLayout, count: usize) -> Option<PaneLayout> {
+        match layout {
+            PaneLayout::Terminal { index, .. } if *index >= count => None,
+            PaneLayout::Group { horizontal, children } => {
+                let mut children: Vec<_> = children.iter().filter_map(|child| available_layout(child, count)).collect();
+                match children.len() { 0 => None, 1 => children.pop(), _ => Some(PaneLayout::Group { horizontal: *horizontal, children }) }
+            }
+            _ => Some(layout.clone()),
+        }
+    }
+    let layout = snapshot.layout.as_ref().and_then(|layout| available_layout(layout, terminals.len()));
+    if let Some(layout) = &layout {
         let mut focused = None;
         let view = editor.tree.focus;
-        rebuild(editor, layout, &ids, view, &mut focused);
+        rebuild(editor, layout, &ids, terminals, view, &mut focused);
         if let Some(view) = focused { editor.focus(view); }
         fn leaves(tree: helix_view::tree::SplitTree, out: &mut Vec<helix_view::ViewId>) {
             match tree {
