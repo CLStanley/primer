@@ -3755,51 +3755,38 @@ fn workspace_identity(root: &Path) -> anyhow::Result<crate::projects::sessions::
 }
 
 fn primer_project_clear_saved(cx: &mut Context) {
-    use crate::projects::{registry::ProjectRegistry, sessions::SessionStore};
+    use crate::projects::sessions::SessionStore;
+    let Some(root) = cx.editor.active_project_root.clone() else {
+        ui::notification::notify(cx.jobs, ui::notification::Severity::Info, "Saved workspace", "No active project".to_owned());
+        return;
+    };
     let result = (|| -> anyhow::Result<_> {
+        let identity = workspace_identity(&root)?;
         let path = SessionStore::default_path()?;
         let store = SessionStore::read(&path)?;
-        let registry = ProjectRegistry::read(&ProjectRegistry::default_path()?)?;
-        let mut entries = Vec::new();
-        for project in scoped_projects(&registry)? {
-            let identity = workspace_identity(&project.root)?;
-            if store.get(&identity).is_some() { entries.push((project, identity)); }
-        }
-        Ok((path, entries))
+        Ok((identity, path, store))
     })();
-    let (path, entries) = match result {
+    let (identity, path, store) = match result {
         Ok(value) => value,
         Err(error) => { cx.editor.set_error(error.to_string()); return; }
     };
-    if entries.is_empty() { cx.editor.set_status("No saved workspaces"); return; }
-    use crate::projects::{Project, sessions::ProjectIdentity};
-    let picker = Picker::new(
-        [PickerColumn::new("Project", |entry: &(Project, ProjectIdentity), _| entry.0.name.clone().into())],
-        0, entries, (), move |cx, entry: &(Project, ProjectIdentity), _| {
-            let (name, identity, path) = (entry.0.name.clone(), entry.1.clone(), path.clone());
-            cx.jobs.callback(async move {
-                Ok(Callback::EditorCompositor(Box::new(move |editor, compositor| {
-                    let mut prompt = Prompt::new(format!("Clear saved workspace? Type {name}: ").into(), None,
-                        ui::completers::none, move |cx, input, event| {
-                            if event != PromptEvent::Validate { return; }
-                            if input != name { cx.editor.set_error("Project name does not match"); return; }
-                            let result = (|| -> anyhow::Result<()> {
-                                let mut store = SessionStore::read(&path)?;
-                                store.clear(&identity);
-                                store.save(&path)
-                            })();
-                            match result {
-                                Ok(()) => cx.editor.set_status("Saved workspace cleared; open buffers unchanged"),
-                                Err(error) => cx.editor.set_error(error.to_string()),
-                            }
-                        });
-                    prompt.recalculate_completion(editor);
-                    compositor.push(Box::new(prompt));
-                })))
-            });
-        },
-    ).with_title("Clear Saved Workspace");
-    cx.push_layer(Box::new(overlaid(picker)));
+    if store.get(&identity).is_none() {
+        ui::notification::notify(cx.jobs, ui::notification::Severity::Info, "Saved workspace", "No saved workspace for the active project".to_owned());
+        return;
+    }
+    let name = cx.editor.active_project_name.clone().unwrap_or_else(|| root.display().to_string());
+    cx.push_layer(Box::new(ui::workspace_dialog::ClearSavedDialog::new(name, move |editor| {
+        let result = (|| -> anyhow::Result<()> {
+            anyhow::ensure!(editor.active_project_root.as_ref() == Some(&root) && workspace_identity(&root)? == identity, "Active project changed; retry");
+            let mut store = SessionStore::read(&path)?;
+            store.clear(&identity);
+            store.save(&path)
+        })();
+        match result {
+            Ok(()) => editor.set_status("Saved workspace cleared; open buffers unchanged"),
+            Err(error) => editor.set_error(error.to_string()),
+        }
+    })));
 }
 
 fn primer_project_forget(cx: &mut Context) {
