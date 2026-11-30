@@ -3726,12 +3726,12 @@ fn primer_project_clear(cx: &mut Context) {
         Ok(None) => {}
     }
     let name = cx.editor.active_project_name.clone().unwrap_or_else(|| root.display().to_string());
-    cx.push_layer(Box::new(ui::workspace_dialog::WorkspaceDialog::leaving_only(name, move |editor, save, _| {
+    cx.push_layer(Box::new(ui::workspace_dialog::WorkspaceDialog::leaving_only(name, move |editor, compositor, save, _| {
         use crate::projects::{sessions::{ProjectIdentity, SessionStore}, workspace};
         let result = (|| -> anyhow::Result<()> {
             anyhow::ensure!(editor.active_project_root.as_ref() == Some(&root), "Active project changed; retry");
             let identity = ProjectIdentity::Local { root: root.clone() };
-            workspace::transition(editor, Some((&identity, &root)), save, None, &SessionStore::default_path()?)?;
+            workspace::transition_with_terminals(editor, compositor, Some((&identity, &root)), save, None, None, &SessionStore::default_path()?)?;
             editor.active_project_root = None;
             editor.active_project_name = None;
             Ok(())
@@ -3884,7 +3884,7 @@ fn local_project_session_picker(editor: &mut helix_view::Editor, compositor: &mu
     let has_snapshot = incoming.is_some();
     let skip = outgoing.is_none() && !has_snapshot && editor.write_count == 0
         && editor.documents().all(|doc| doc.path().is_none() && !doc.is_modified() && !editor.terminal_documents.contains(&doc.id()));
-    let confirm = move |editor: &mut helix_view::Editor, save: bool, restore: bool| {
+    let confirm = move |editor: &mut helix_view::Editor, compositor: &mut crate::compositor::Compositor, save: bool, restore: bool| {
             if editor.active_project_root != outgoing {
                 editor.set_error("Active project changed; retry the transition");
                 return false;
@@ -3892,7 +3892,8 @@ fn local_project_session_picker(editor: &mut helix_view::Editor, compositor: &mu
             let identity = outgoing.as_ref().map(|root| ProjectIdentity::Local { root: root.clone() });
             let previous = identity.as_ref().zip(outgoing.as_deref());
             let target = if restore { incoming.as_ref().map(|snapshot| (snapshot, project.root.as_path())) } else { None };
-            match workspace::transition(editor, previous, save, target, &path) {
+            let target_owner = ProjectIdentity::Local { root: project.root.clone() };
+            match workspace::transition_with_terminals(editor, compositor, previous, save, target, Some(&target_owner), &path) {
                 Ok(()) => {
                     editor.active_project_root = Some(project.root.clone());
                     editor.active_project_name = Some(project.name.clone());
@@ -3903,7 +3904,7 @@ fn local_project_session_picker(editor: &mut helix_view::Editor, compositor: &mu
             false
     };
     if skip {
-        confirm(editor, false, false);
+        confirm(editor, compositor, false, false);
     } else {
         compositor.push(Box::new(crate::ui::workspace_dialog::WorkspaceDialog::new(leaving, opening, has_snapshot, confirm)));
     }
