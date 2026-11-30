@@ -194,6 +194,13 @@ impl Compositor {
         Some(name)
     }
 
+    pub fn parked_terminal_identity(&self, id: helix_view::DocumentId) -> Option<&str> {
+        self.parked_terminals.iter().find_map(|(_, layer)| {
+            let terminal = layer.as_any().downcast_ref::<crate::ui::terminal::TerminalView>()?;
+            (terminal.document_id() == id).then(|| terminal.session_identity())
+        })
+    }
+
     pub fn parked_terminal_ids(&self, owner: Option<&crate::projects::sessions::ProjectIdentity>) -> Vec<helix_view::DocumentId> {
         self.parked_terminals.iter().filter_map(|(_, layer)| {
             let terminal = layer.as_any().downcast_ref::<crate::ui::terminal::TerminalView>()?;
