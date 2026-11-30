@@ -19,6 +19,8 @@ use tui::buffer::Buffer;
 pub struct TerminalView {
     terminal: RunningTerminal,
     document_id: helix_view::DocumentId,
+    workspace_owner: Option<crate::projects::sessions::ProjectIdentity>,
+    launch_directory: Option<std::path::PathBuf>,
     last_size: Option<(u16, u16)>,
     error: Option<String>,
     input_mode: TerminalInputMode,
@@ -37,6 +39,8 @@ impl TerminalView {
         Self {
             terminal,
             document_id,
+            workspace_owner: None,
+            launch_directory: None,
             last_size: None,
             error: None,
             input_mode: TerminalInputMode::Terminal,
@@ -48,6 +52,21 @@ impl TerminalView {
             selection_anchor: None,
             terminal_selection: None,
         }
+    }
+
+    /// Record workspace ownership independently of focus and temporary SSH mounts.
+    pub fn with_workspace(mut self, owner: Option<crate::projects::sessions::ProjectIdentity>, directory: std::path::PathBuf) -> Self {
+        self.workspace_owner = owner;
+        self.launch_directory = Some(directory);
+        self
+    }
+
+    pub fn workspace_owner(&self) -> Option<&crate::projects::sessions::ProjectIdentity> {
+        self.workspace_owner.as_ref()
+    }
+
+    pub fn launch_directory(&self) -> Option<&std::path::Path> {
+        self.launch_directory.as_deref()
     }
 
     /// Convert the visible VT grid to a Rope with one line per screen row.
