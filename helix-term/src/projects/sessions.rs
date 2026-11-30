@@ -229,6 +229,11 @@ pub fn validate(snapshot: &WorkspaceSnapshot, mounted_root: &Path) -> Result<Vec
     };
     anyhow::ensure!(root.is_absolute() && mounted_root.is_absolute(), "Project roots must be absolute");
     anyhow::ensure!(snapshot.active_document.is_none_or(|index| index < snapshot.documents.len()), "Invalid active document index");
+    let mut identities = std::collections::BTreeSet::new();
+    for terminal in &snapshot.terminals {
+        anyhow::ensure!(!terminal.identity.is_empty() && identities.insert(&terminal.identity), "Invalid terminal identity");
+        anyhow::ensure!(terminal.directory.is_absolute(), "Invalid terminal directory");
+    }
     let mut seen_documents = std::collections::BTreeSet::new();
     let mut seen_terminals = std::collections::BTreeSet::new();
     for entry in &snapshot.buffer_order {
