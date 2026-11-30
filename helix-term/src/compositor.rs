@@ -194,6 +194,23 @@ impl Compositor {
         Some(name)
     }
 
+    pub fn parked_terminal_ids(&self, owner: Option<&crate::projects::sessions::ProjectIdentity>) -> Vec<helix_view::DocumentId> {
+        self.parked_terminals.iter().filter_map(|(_, layer)| {
+            let terminal = layer.as_any().downcast_ref::<crate::ui::terminal::TerminalView>()?;
+            (terminal.workspace_owner() == owner).then_some(terminal.document_id())
+        }).collect()
+    }
+
+    pub fn restore_parked_terminals(&mut self, editor: &mut Editor, owner: Option<&crate::projects::sessions::ProjectIdentity>) {
+        for old_id in self.parked_terminal_ids(owner) {
+            let id = editor.new_file(helix_view::editor::Action::Load);
+            if let Some(name) = self.reattach_terminal(old_id, id) {
+                editor.terminal_documents.insert(id);
+                editor.terminal_names.insert(id, name);
+            }
+        }
+    }
+
     pub fn has_live_terminals(&self) -> bool {
         !self.parked_terminals.is_empty() || self.layers.iter().any(|layer| {
             layer.as_any().is::<crate::ui::terminal::TerminalView>()
