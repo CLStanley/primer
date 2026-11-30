@@ -418,6 +418,7 @@ impl MappableCommand {
         primer_project_picker, "Switch remembered projects",
         primer_project_register, "Add a directory as a project",
         primer_project_clear, "Clear the active project context",
+        primer_project_clear_saved, "Clear a saved project workspace without unregistering it",
         primer_project_forget, "Forget the active project without deleting files",
         file_picker_in_current_buffer_directory, "Open file picker at current buffer's directory",
         file_picker_in_current_directory, "Open file picker at current working directory",
@@ -3743,6 +3744,64 @@ fn primer_project_clear(cx: &mut Context) {
 }
 
 /// Choose any remembered project to forget, regardless of active context.
+fn workspace_identity(root: &Path) -> anyhow::Result<crate::projects::sessions::ProjectIdentity> {
+    use crate::projects::sessions::ProjectIdentity;
+    Ok(match typed::remote_project_context()? {
+        None => ProjectIdentity::Local { root: root.to_path_buf() },
+        Some((destination, remote, mount)) => ProjectIdentity::Remote {
+            destination, root: remote.join(root.strip_prefix(&mount)?),
+        },
+    })
+}
+
+fn primer_project_clear_saved(cx: &mut Context) {
+    use crate::projects::{registry::ProjectRegistry, sessions::SessionStore};
+    let result = (|| -> anyhow::Result<_> {
+        let path = SessionStore::default_path()?;
+        let store = SessionStore::read(&path)?;
+        let registry = ProjectRegistry::read(&ProjectRegistry::default_path()?)?;
+        let mut entries = Vec::new();
+        for project in scoped_projects(&registry)? {
+            let identity = workspace_identity(&project.root)?;
+            if store.get(&identity).is_some() { entries.push((project, identity)); }
+        }
+        Ok((path, entries))
+    })();
+    let (path, entries) = match result {
+        Ok(value) => value,
+        Err(error) => { cx.editor.set_error(error.to_string()); return; }
+    };
+    if entries.is_empty() { cx.editor.set_status("No saved workspaces"); return; }
+    use crate::projects::{Project, sessions::ProjectIdentity};
+    let picker = Picker::new(
+        [PickerColumn::new("Project", |entry: &(Project, ProjectIdentity), _| entry.0.name.clone().into())],
+        0, entries, (), move |cx, entry: &(Project, ProjectIdentity), _| {
+            let (name, identity, path) = (entry.0.name.clone(), entry.1.clone(), path.clone());
+            cx.jobs.callback(async move {
+                Ok(Callback::EditorCompositor(Box::new(move |editor, compositor| {
+                    let mut prompt = Prompt::new(format!("Clear saved workspace? Type {name}: ").into(), None,
+                        ui::completers::none, move |cx, input, event| {
+                            if event != PromptEvent::Validate { return; }
+                            if input != name { cx.editor.set_error("Project name does not match"); return; }
+                            let result = (|| -> anyhow::Result<()> {
+                                let mut store = SessionStore::read(&path)?;
+                                store.clear(&identity);
+                                store.save(&path)
+                            })();
+                            match result {
+                                Ok(()) => cx.editor.set_status("Saved workspace cleared; open buffers unchanged"),
+                                Err(error) => cx.editor.set_error(error.to_string()),
+                            }
+                        });
+                    prompt.recalculate_completion(editor);
+                    compositor.push(Box::new(prompt));
+                })))
+            });
+        },
+    ).with_title("Clear Saved Workspace");
+    cx.push_layer(Box::new(overlaid(picker)));
+}
+
 fn primer_project_forget(cx: &mut Context) {
     use crate::projects::registry::ProjectRegistry;
     let registry_path = match ProjectRegistry::default_path() {
@@ -3786,7 +3845,12 @@ fn primer_project_forget(cx: &mut Context) {
                     }
                     let result = (|| -> anyhow::Result<()> {
                         let mut registry = ProjectRegistry::read(&path)?;
+                        let identity = workspace_identity(&root)?;
+                        let session_path = crate::projects::sessions::SessionStore::default_path()?;
+                        let mut store = crate::projects::sessions::SessionStore::read(&session_path)?;
                         forget_scoped_project(&mut registry, &root)?;
+                        store.clear(&identity);
+                        store.save(&session_path)?;
                         registry.save(&path)
                     })();
                     match result {
