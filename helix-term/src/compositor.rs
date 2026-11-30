@@ -201,14 +201,17 @@ impl Compositor {
         }).collect()
     }
 
-    pub fn restore_parked_terminals(&mut self, editor: &mut Editor, owner: Option<&crate::projects::sessions::ProjectIdentity>) {
+    pub fn restore_parked_terminals(&mut self, editor: &mut Editor, owner: Option<&crate::projects::sessions::ProjectIdentity>) -> Vec<helix_view::DocumentId> {
+        let mut restored = Vec::new();
         for old_id in self.parked_terminal_ids(owner) {
             let id = editor.new_file(helix_view::editor::Action::Load);
             if let Some(name) = self.reattach_terminal(old_id, id) {
                 editor.terminal_documents.insert(id);
                 editor.terminal_names.insert(id, name);
+                restored.push(id);
             }
         }
+        restored
     }
 
     pub fn has_live_terminals(&self) -> bool {
