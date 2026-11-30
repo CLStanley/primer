@@ -124,15 +124,7 @@ pub fn transition_with_terminals(
     }
     if save_outgoing {
         let (identity, mounted_root) = outgoing.ok_or_else(|| anyhow!("No outgoing project to save"))?;
-        let mut snapshot = sessions::capture(editor, identity.clone(), mounted_root)?;
-        for &id in &terminals {
-            let terminal = compositor.find_terminal_document(id).ok_or_else(|| anyhow!("Terminal component missing"))?;
-            snapshot.terminals.push(sessions::TerminalSnapshot {
-                identity: terminal.session_identity().to_owned(),
-                name: editor.terminal_names.get(&id).cloned().unwrap_or_else(|| "terminal".into()),
-                directory: terminal.launch_directory().unwrap_or(mounted_root).to_path_buf(),
-            });
-        }
+        let snapshot = capture_live(editor, compositor, identity, mounted_root)?;
         let mut store = SessionStore::read(store_path)?;
         store.insert(snapshot);
         store.save(store_path)?;
@@ -208,4 +200,29 @@ pub fn transition_with_terminals(
         }
     }
     Ok(())
+}
+
+/// Capture workspace metadata without closing buffers or changing terminal state.
+pub fn capture_live(editor: &Editor, compositor: &mut crate::compositor::Compositor, identity: &ProjectIdentity, mounted_root: &Path) -> Result<WorkspaceSnapshot> {
+    let terminals: Vec<_> = editor.documents().filter(|doc| editor.terminal_documents.contains(&doc.id())).map(|doc| doc.id()).collect();
+    let mut snapshot = sessions::capture(editor, identity.clone(), mounted_root)?;
+    for &id in &terminals {
+        let terminal = compositor.find_terminal_document(id).ok_or_else(|| anyhow!("Terminal component missing"))?;
+        ensure!(terminal.workspace_owner() == Some(identity), "Terminal belongs to a different workspace");
+        snapshot.terminals.push(sessions::TerminalSnapshot {
+            identity: terminal.session_identity().to_owned(),
+            name: editor.terminal_names.get(&id).cloned().unwrap_or_else(|| "terminal".into()),
+            directory: terminal.launch_directory().unwrap_or(mounted_root).to_path_buf(),
+        });
+    }
+
+    Ok(snapshot)
+}
+
+/// Compare only persisted metadata, not document contents or terminal output.
+pub fn has_changed(snapshot: &WorkspaceSnapshot, previous: Option<&WorkspaceSnapshot>) -> bool {
+    match previous {
+        Some(previous) => snapshot != previous,
+        None => !snapshot.documents.is_empty() || !snapshot.terminals.is_empty(),
+    }
 }
