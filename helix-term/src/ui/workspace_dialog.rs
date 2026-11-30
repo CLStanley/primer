@@ -181,3 +181,70 @@ impl Component for ClearSavedDialog {
         surface.set_stringn(x, popup.y + 6, "Left/Right: Choose   Enter: Confirm   Esc: Cancel", (width - 4) as usize, normal);
     }
 }
+
+const QUIT_ID: &str = "primer-quit-workspace";
+type QuitConfirm = Box<dyn FnOnce(&mut helix_view::Editor, bool)>;
+
+pub struct QuitWorkspaceDialog {
+    name: Option<String>,
+    live_terminals: bool,
+    choice: usize,
+    confirm: Option<QuitConfirm>,
+}
+
+impl QuitWorkspaceDialog {
+    pub fn new(name: Option<String>, live_terminals: bool, confirm: impl FnOnce(&mut helix_view::Editor, bool) + 'static) -> Self {
+        Self { name, live_terminals, choice: 0, confirm: Some(Box::new(confirm)) }
+    }
+    fn choices(&self) -> &[&str] {
+        if self.name.is_some() { &["Save & Quit", "Don't Save", "Cancel"] }
+        else { &["Quit", "Cancel"] }
+    }
+}
+
+impl Component for QuitWorkspaceDialog {
+    fn id(&self) -> Option<&'static str> { Some(QUIT_ID) }
+    fn handle_event(&mut self, event: &Event, _: &mut Context) -> EventResult {
+        let Event::Key(key) = event else { return EventResult::Consumed(None); };
+        let count = self.choices().len();
+        match key.code {
+            KeyCode::Esc => EventResult::Consumed(Some(Box::new(|compositor, _| { compositor.remove(QUIT_ID); }))),
+            KeyCode::Enter => {
+                let confirm = if self.choice == count - 1 { None } else { self.confirm.take() };
+                let save = self.name.is_some() && self.choice == 0;
+                EventResult::Consumed(Some(Box::new(move |compositor, cx| {
+                    compositor.remove(QUIT_ID);
+                    if let Some(confirm) = confirm { confirm(cx.editor, save); }
+                })))
+            }
+            KeyCode::Left | KeyCode::Up => { self.choice = (self.choice + count - 1) % count; EventResult::Consumed(None) }
+            KeyCode::Right | KeyCode::Down | KeyCode::Tab => { self.choice = (self.choice + count + if key.modifiers.contains(KeyModifiers::SHIFT) { count - 1 } else { 1 }) % count; EventResult::Consumed(None) }
+            _ => EventResult::Consumed(None),
+        }
+    }
+    fn render(&mut self, area: Rect, surface: &mut Buffer, cx: &mut Context) {
+        let width = area.width.saturating_sub(4).min(72);
+        let height = 9;
+        if width < 24 || area.height < height { return; }
+        let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
+        let theme = &cx.editor.theme;
+        surface.clear_with(popup, theme.get("ui.background"));
+        let border = match cx.editor.config().border_style {
+            UiBorderStyle::Square => BorderType::Plain,
+            UiBorderStyle::Rounded => BorderType::Rounded,
+            UiBorderStyle::Double => BorderType::Double,
+        };
+        Block::bordered().title(" Quit Primer ").border_type(border).border_style(theme.get("ui.window")).render(popup, surface);
+        let x = popup.x + 2;
+        let normal = theme.get("ui.text");
+        let message = self.name.as_ref().map(|name| format!("Save changed workspace for {name}?")).unwrap_or_else(|| "Quit Primer?".into());
+        surface.set_stringn(x, popup.y + 1, &message, (width - 4) as usize, normal);
+        if self.live_terminals {
+            surface.set_stringn(x, popup.y + 2, "Quitting ends live terminals, including parked sessions.", (width - 4) as usize, normal);
+        }
+        for (index, choice) in self.choices().iter().enumerate() {
+            surface.set_stringn(x, popup.y + 4 + index as u16, choice, (width - 4) as usize, if index == self.choice { theme.get("ui.menu.selected") } else { normal });
+        }
+        surface.set_stringn(x, popup.y + 7, "Tab: Choose   Enter: Confirm   Esc: Cancel", (width - 4) as usize, normal);
+    }
+}
