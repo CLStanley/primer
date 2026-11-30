@@ -330,8 +330,9 @@ impl Application {
             tokio::select! {
                 biased;
 
-                _ = tokio::time::sleep(std::time::Duration::from_millis(33)), if self.compositor.find::<ui::terminal::TerminalView>().is_some() => {
-                    // Poll PTY output while a terminal is visible, even without key input.
+                _ = tokio::time::sleep(std::time::Duration::from_millis(33)), if self.compositor.has_live_terminals() => {
+                    // Drain hidden and parked PTYs as well as visible terminals.
+                    self.compositor.poll_terminal_output();
                     self.render().await;
                 }
                 Some(signal) = self.signals.next() => {
