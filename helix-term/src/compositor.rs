@@ -77,6 +77,7 @@ pub trait Component: Any + AnyComponent {
 
 pub struct Compositor {
     layers: Vec<Box<dyn Component>>,
+    parked_terminals: Vec<(String, Box<dyn Component>)>,
     area: Rect,
 
     pub(crate) last_picker: Option<Box<dyn Component>>,
@@ -87,6 +88,7 @@ impl Compositor {
     pub fn new(area: Rect) -> Self {
         Self {
             layers: Vec::new(),
+            parked_terminals: Vec::new(),
             area,
             last_picker: None,
             full_redraw: false,
@@ -163,6 +165,48 @@ impl Compositor {
                 .downcast_mut::<crate::ui::terminal::TerminalView>()?;
             (terminal.document_id() == id).then_some(terminal)
         })
+    }
+
+    /// Detach a live terminal from rendering without dropping its PTY.
+    /// The caller must separately remove its old editor buffer.
+    pub fn park_terminal(&mut self, id: helix_view::DocumentId, name: String) -> bool {
+        let Some(index) = self.layers.iter().position(|layer| {
+            layer.as_any().downcast_ref::<crate::ui::terminal::TerminalView>()
+                .is_some_and(|terminal| terminal.document_id() == id)
+        }) else { return false; };
+        let layer = self.layers.remove(index);
+        self.parked_terminals.push((name, layer));
+        self.need_full_redraw();
+        true
+    }
+
+    /// Reattach a parked terminal to a caller-provided fresh document.
+    pub fn reattach_terminal(&mut self, old_id: helix_view::DocumentId, new_id: helix_view::DocumentId) -> Option<String> {
+        let index = self.parked_terminals.iter().position(|(_, layer)| {
+            layer.as_any().downcast_ref::<crate::ui::terminal::TerminalView>()
+                .is_some_and(|terminal| terminal.document_id() == old_id)
+        })?;
+        let (name, mut layer) = self.parked_terminals.remove(index);
+        layer.as_any_mut().downcast_mut::<crate::ui::terminal::TerminalView>()
+            .expect("parked layer is a terminal").rebind_document(new_id);
+        self.push(layer);
+        self.need_full_redraw();
+        Some(name)
+    }
+
+    pub fn has_live_terminals(&self) -> bool {
+        !self.parked_terminals.is_empty() || self.layers.iter().any(|layer| {
+            layer.as_any().is::<crate::ui::terminal::TerminalView>()
+        })
+    }
+
+    /// Drain every PTY, including hidden and parked sessions.
+    pub fn poll_terminal_output(&mut self) {
+        for layer in self.layers.iter_mut().chain(self.parked_terminals.iter_mut().map(|(_, layer)| layer)) {
+            if let Some(terminal) = layer.as_any_mut().downcast_mut::<crate::ui::terminal::TerminalView>() {
+                terminal.poll_output();
+            }
+        }
     }
 
     /// Remove only the terminal session associated with the given document.
