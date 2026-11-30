@@ -3,7 +3,7 @@ use helix_view::{graphics::Rect, keyboard::{KeyCode, KeyModifiers}, editor::UiBo
 use tui::{buffer::Buffer, widgets::{Block, BorderType, Widget}};
 
 const ID: &str = "primer-workspace-transition";
-type Confirm = Box<dyn FnOnce(&mut helix_view::Editor, bool, bool)>;
+type Confirm = Box<dyn FnOnce(&mut helix_view::Editor, bool, bool) -> bool>;
 
 pub struct WorkspaceDialog {
     leaving: Option<String>,
@@ -17,12 +17,12 @@ pub struct WorkspaceDialog {
 
 impl WorkspaceDialog {
     pub fn new(leaving: Option<String>, opening: String, has_snapshot: bool,
-        confirm: impl FnOnce(&mut helix_view::Editor, bool, bool) + 'static) -> Self {
+        confirm: impl FnOnce(&mut helix_view::Editor, bool, bool) -> bool + 'static) -> Self {
         Self { save: leaving.is_some(), restore: has_snapshot, leaving, opening: Some(opening),
             has_snapshot, focus: 0, confirm: Some(Box::new(confirm)) }
     }
 
-    pub fn leaving_only(leaving: String, confirm: impl FnOnce(&mut helix_view::Editor, bool, bool) + 'static) -> Self {
+    pub fn leaving_only(leaving: String, confirm: impl FnOnce(&mut helix_view::Editor, bool, bool) -> bool + 'static) -> Self {
         Self { leaving: Some(leaving), opening: None, has_snapshot: false, save: true, restore: false, focus: 0, confirm: Some(Box::new(confirm)) }
     }
 
@@ -49,7 +49,11 @@ impl Component for WorkspaceDialog {
                 let (save, restore) = (self.save, self.restore);
                 return EventResult::Consumed(Some(Box::new(move |compositor, cx| {
                     compositor.remove(ID);
-                    if let Some(confirm) = confirm { confirm(cx.editor, save, restore); }
+                    if let Some(confirm) = confirm {
+                        if confirm(cx.editor, save, restore) {
+                            compositor.push(Box::new(crate::ui::dashboard::Dashboard::new()));
+                        }
+                    }
                 })));
             }
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => self.focus = (self.focus + fields.len() - 1) % fields.len(),
