@@ -21,6 +21,7 @@ pub struct TerminalView {
     document_id: helix_view::DocumentId,
     workspace_owner: Option<crate::projects::sessions::ProjectIdentity>,
     launch_directory: Option<std::path::PathBuf>,
+    session_identity: String,
     last_size: Option<(u16, u16)>,
     error: Option<String>,
     input_mode: TerminalInputMode,
@@ -41,6 +42,7 @@ impl TerminalView {
             document_id,
             workspace_owner: None,
             launch_directory: None,
+            session_identity: new_session_identity(),
             last_size: None,
             error: None,
             input_mode: TerminalInputMode::Terminal,
@@ -74,6 +76,13 @@ impl TerminalView {
 
     pub fn workspace_owner(&self) -> Option<&crate::projects::sessions::ProjectIdentity> {
         self.workspace_owner.as_ref()
+    }
+
+    pub fn session_identity(&self) -> &str { &self.session_identity }
+
+    pub fn with_session_identity(mut self, identity: String) -> Self {
+        self.session_identity = identity;
+        self
     }
 
     pub fn launch_directory(&self) -> Option<&std::path::Path> {
@@ -1024,4 +1033,12 @@ impl Component for TerminalRenameDialog {
             style,
         );
     }
+}
+
+// Independent of document IDs, which change when a terminal is reattached.
+fn new_session_identity() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!("{timestamp:x}-{:x}-{:x}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
 }
