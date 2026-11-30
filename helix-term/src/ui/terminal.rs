@@ -61,6 +61,17 @@ impl TerminalView {
         self
     }
 
+    /// Rebind the same running PTY to a newly created editor document.
+    pub fn rebind_document(&mut self, id: helix_view::DocumentId) {
+        self.document_id = id;
+    }
+
+    pub fn poll_output(&mut self) {
+        if let Err(error) = self.terminal.drain_output() {
+            self.error = Some(error.to_string());
+        }
+    }
+
     pub fn workspace_owner(&self) -> Option<&crate::projects::sessions::ProjectIdentity> {
         self.workspace_owner.as_ref()
     }
@@ -699,9 +710,7 @@ impl Component for TerminalView {
                 }
             }
         }
-        if let Err(err) = self.terminal.drain_output() {
-            self.error = Some(err.to_string());
-        }
+        self.poll_output();
         render_terminal(
             self.terminal.screen(),
             area,
