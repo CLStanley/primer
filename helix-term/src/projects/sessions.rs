@@ -42,12 +42,21 @@ pub enum PaneLayout {
 pub enum BufferOrder { Document(usize), Terminal(usize) }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSnapshot {
+    pub identity: String,
+    pub name: String,
+    pub directory: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
     pub project: ProjectIdentity,
     pub documents: Vec<DocumentSnapshot>,
     pub active_document: Option<usize>,
     #[serde(default)]
     pub buffer_order: Vec<BufferOrder>,
+    #[serde(default)]
+    pub terminals: Vec<TerminalSnapshot>,
     #[serde(default)]
     pub layout: Option<PaneLayout>,
 }
@@ -191,7 +200,7 @@ pub fn capture(
         }
     }
     let layout = capture_layout(editor, editor.tree.split_tree(), root, mounted_root);
-    Ok(WorkspaceSnapshot { project, documents, active_document, buffer_order, layout })
+    Ok(WorkspaceSnapshot { project, documents, active_document, buffer_order, terminals: Vec::new(), layout })
 }
 
 fn validate_layout(layout: &PaneLayout, documents: &[DocumentSnapshot], depth: usize) -> Result<usize> {
@@ -426,6 +435,7 @@ mod tests {
                 project, documents: vec![DocumentSnapshot { path: PathBuf::from("/code/main.rs"), cursor: 12, scroll: 3, ranges: vec![(12, 8), (20, 22)], primary: 1, horizontal_offset: 4, vertical_offset: 2 }],
                 active_document: Some(0),
                 buffer_order: vec![BufferOrder::Document(0)],
+                terminals: Vec::new(),
                 layout: None,
             });
         }
