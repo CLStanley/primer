@@ -3736,8 +3736,8 @@ fn primer_project_clear(cx: &mut Context) {
             Ok(())
         })();
         match result {
-            Ok(()) => editor.set_status("Project context cleared"),
-            Err(error) => editor.set_error(format!("Project transition failed: {error:#}")),
+            Ok(()) => { editor.set_status("Project context cleared"); true }
+            Err(error) => { editor.set_error(format!("Project transition failed: {error:#}")); false }
         }
     })));
 }
@@ -3836,7 +3836,7 @@ fn local_project_session_picker(editor: &mut helix_view::Editor, compositor: &mu
     let confirm = move |editor: &mut helix_view::Editor, save: bool, restore: bool| {
             if editor.active_project_root != outgoing {
                 editor.set_error("Active project changed; retry the transition");
-                return;
+                return false;
             }
             let identity = outgoing.as_ref().map(|root| ProjectIdentity::Local { root: root.clone() });
             let previous = identity.as_ref().zip(outgoing.as_deref());
@@ -3849,6 +3849,7 @@ fn local_project_session_picker(editor: &mut helix_view::Editor, compositor: &mu
                 }
                 Err(error) => editor.set_error(format!("Project transition failed: {error:#}")),
             }
+            false
     };
     if skip {
         confirm(editor, false, false);
