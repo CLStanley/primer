@@ -119,3 +119,65 @@ impl Component for WorkspaceDialog {
         line("Tab: Next   Left/Right: Choose   Enter: Confirm", normal);
     }
 }
+
+const CLEAR_ID: &str = "primer-clear-saved-workspace";
+
+pub struct ClearSavedDialog {
+    name: String,
+    yes: bool,
+    confirm: Option<Box<dyn FnOnce(&mut helix_view::Editor)>>,
+}
+
+impl ClearSavedDialog {
+    pub fn new(name: String, confirm: impl FnOnce(&mut helix_view::Editor) + 'static) -> Self {
+        Self { name, yes: false, confirm: Some(Box::new(confirm)) }
+    }
+}
+
+impl Component for ClearSavedDialog {
+    fn id(&self) -> Option<&'static str> { Some(CLEAR_ID) }
+
+    fn handle_event(&mut self, event: &Event, _: &mut Context) -> EventResult {
+        let Event::Key(key) = event else { return EventResult::Consumed(None); };
+        match key.code {
+            KeyCode::Esc => EventResult::Consumed(Some(Box::new(|compositor, _| { compositor.remove(CLEAR_ID); }))),
+            KeyCode::Enter => {
+                let confirm = if self.yes { self.confirm.take() } else { None };
+                EventResult::Consumed(Some(Box::new(move |compositor, cx| {
+                    compositor.remove(CLEAR_ID);
+                    if let Some(confirm) = confirm { confirm(cx.editor); }
+                })))
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Up | KeyCode::Down => {
+                self.yes = !self.yes;
+                EventResult::Consumed(None)
+            }
+            _ => EventResult::Consumed(None),
+        }
+    }
+
+    fn render(&mut self, area: Rect, surface: &mut Buffer, cx: &mut Context) {
+        let width = area.width.saturating_sub(4).min(68);
+        let height = 8;
+        if width < 24 || area.height < height { return; }
+        let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
+        let theme = &cx.editor.theme;
+        surface.clear_with(popup, theme.get("ui.background"));
+        let border = match cx.editor.config().border_style {
+            UiBorderStyle::Square => BorderType::Plain,
+            UiBorderStyle::Rounded => BorderType::Rounded,
+            UiBorderStyle::Double => BorderType::Double,
+        };
+        Block::bordered().title(" Clear Saved Workspace ").border_type(border)
+            .border_style(theme.get("ui.window")).render(popup, surface);
+        let x = popup.x + 2;
+        let normal = theme.get("ui.text");
+        let selected = theme.get("ui.menu.selected");
+        surface.set_stringn(x, popup.y + 1, format!("Clear saved workspace for {}?", self.name), (width - 4) as usize, normal);
+        surface.set_stringn(x, popup.y + 2, "Open buffers and registration remain unchanged.", (width - 4) as usize, normal);
+        let center = popup.x + width / 2;
+        surface.set_string(center - 8, popup.y + 4, "  No  ", if !self.yes { selected } else { normal });
+        surface.set_string(center + 2, popup.y + 4, " Yes ", if self.yes { selected } else { normal });
+        surface.set_stringn(x, popup.y + 6, "Left/Right: Choose   Enter: Confirm   Esc: Cancel", (width - 4) as usize, normal);
+    }
+}
