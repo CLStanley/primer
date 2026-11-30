@@ -38,10 +38,16 @@ pub enum PaneLayout {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "index", rename_all = "kebab-case")]
+pub enum BufferOrder { Document(usize), Terminal(usize) }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
     pub project: ProjectIdentity,
     pub documents: Vec<DocumentSnapshot>,
     pub active_document: Option<usize>,
+    #[serde(default)]
+    pub buffer_order: Vec<BufferOrder>,
     #[serde(default)]
     pub layout: Option<PaneLayout>,
 }
@@ -112,7 +118,14 @@ pub fn capture(
     let focused = editor.tree.views().find(|(_, focused)| *focused).map(|(view, _)| view);
     let mut documents = Vec::new();
     let mut active_document = None;
+    let mut buffer_order = Vec::new();
+    let mut terminal_index = 0;
     for doc in editor.documents() {
+        if editor.terminal_documents.contains(&doc.id()) {
+            buffer_order.push(BufferOrder::Terminal(terminal_index));
+            terminal_index += 1;
+            continue;
+        }
         let Some(path) = doc.path() else { continue };
         let Ok(relative) = path.strip_prefix(mounted_root) else { continue };
         let view = focused.filter(|view| doc.selections().contains_key(&view.id))
@@ -131,6 +144,7 @@ pub fn capture(
             (selection.ranges().iter().map(|range| (range.anchor, range.head)).collect(),
              selection.primary_index(), offset.horizontal_offset, offset.vertical_offset)
         }).unwrap_or_default();
+        buffer_order.push(BufferOrder::Document(documents.len()));
         documents.push(DocumentSnapshot { path: root.join(relative), cursor, scroll,
             ranges, primary, horizontal_offset, vertical_offset });
     }
@@ -177,7 +191,7 @@ pub fn capture(
         }
     }
     let layout = capture_layout(editor, editor.tree.split_tree(), root, mounted_root);
-    Ok(WorkspaceSnapshot { project, documents, active_document, layout })
+    Ok(WorkspaceSnapshot { project, documents, active_document, buffer_order, layout })
 }
 
 fn validate_layout(layout: &PaneLayout, documents: &[DocumentSnapshot], depth: usize) -> Result<usize> {
@@ -206,6 +220,14 @@ pub fn validate(snapshot: &WorkspaceSnapshot, mounted_root: &Path) -> Result<Vec
     };
     anyhow::ensure!(root.is_absolute() && mounted_root.is_absolute(), "Project roots must be absolute");
     anyhow::ensure!(snapshot.active_document.is_none_or(|index| index < snapshot.documents.len()), "Invalid active document index");
+    let mut seen_documents = std::collections::BTreeSet::new();
+    let mut seen_terminals = std::collections::BTreeSet::new();
+    for entry in &snapshot.buffer_order {
+        match *entry {
+            BufferOrder::Document(index) => anyhow::ensure!(index < snapshot.documents.len() && seen_documents.insert(index), "Invalid document buffer order"),
+            BufferOrder::Terminal(index) => anyhow::ensure!(seen_terminals.insert(index), "Duplicate terminal buffer order"),
+        }
+    }
     let canonical_root = fs::canonicalize(mounted_root)?;
     let paths = snapshot.documents.iter().map(|doc| -> Result<PathBuf> {
         let relative = doc.path.strip_prefix(root).context("Session document outside project")?;
@@ -236,6 +258,17 @@ pub fn restore_with_terminals(
     mounted_root: &Path,
     terminals: &[helix_view::DocumentId],
 ) -> Result<()> {
+    restore_ordered(editor, snapshot, mounted_root, terminals.len(), |_, index| terminals.get(index).copied())
+}
+
+/// Create or reattach terminal buffers in the same sequence as file buffers.
+pub fn restore_ordered(
+    editor: &mut helix_view::Editor,
+    snapshot: &WorkspaceSnapshot,
+    mounted_root: &Path,
+    terminal_count: usize,
+    mut attach: impl FnMut(&mut helix_view::Editor, usize) -> Option<helix_view::DocumentId>,
+) -> Result<()> {
     use helix_view::{editor::Action, view::ViewPosition};
     use helix_core::{Range, Selection};
     let paths = validate(snapshot, mounted_root)?;
@@ -260,7 +293,23 @@ pub fn restore_with_terminals(
 
     let mut ids = std::collections::BTreeMap::new();
     let mut active_id = None;
-    for (index, (path, saved)) in paths.iter().zip(&snapshot.documents).enumerate() {
+    let mut order = snapshot.buffer_order.clone();
+    for index in 0..paths.len() {
+        if !order.contains(&BufferOrder::Document(index)) { order.push(BufferOrder::Document(index)); }
+    }
+    for index in 0..terminal_count {
+        if !order.contains(&BufferOrder::Terminal(index)) { order.push(BufferOrder::Terminal(index)); }
+    }
+    let mut terminals = vec![None; terminal_count];
+    for entry in order {
+        let index = match entry {
+            BufferOrder::Terminal(index) => {
+                if index < terminal_count { terminals[index] = attach(editor, index); }
+                continue;
+            }
+            BufferOrder::Document(index) => index,
+        };
+        let (path, saved) = (&paths[index], &snapshot.documents[index]);
         let action = if editor.tree.is_empty() { Action::VerticalSplit } else { Action::Load };
         let id = editor.open(path, action)?;
         ids.insert(saved.path.clone(), id);
@@ -271,10 +320,10 @@ pub fn restore_with_terminals(
         }
     }
 
-    fn first_document(layout: &PaneLayout, ids: &std::collections::BTreeMap<PathBuf, helix_view::DocumentId>, terminals: &[helix_view::DocumentId]) -> helix_view::DocumentId {
+    fn first_document(layout: &PaneLayout, ids: &std::collections::BTreeMap<PathBuf, helix_view::DocumentId>, terminals: &[Option<helix_view::DocumentId>]) -> helix_view::DocumentId {
         match layout {
             PaneLayout::Pane { document, .. } => ids[&document.path],
-            PaneLayout::Terminal { index, .. } => terminals[*index],
+            PaneLayout::Terminal { index, .. } => terminals[*index].expect("validated terminal pane"),
             PaneLayout::Group { children, .. } => first_document(&children[0], ids, terminals),
         }
     }
@@ -283,7 +332,7 @@ pub fn restore_with_terminals(
         editor: &mut helix_view::Editor,
         layout: &PaneLayout,
         ids: &std::collections::BTreeMap<PathBuf, helix_view::DocumentId>,
-        terminals: &[helix_view::DocumentId],
+        terminals: &[Option<helix_view::DocumentId>],
         view: helix_view::ViewId,
         focused: &mut Option<helix_view::ViewId>,
     ) {
@@ -295,7 +344,7 @@ pub fn restore_with_terminals(
                 if *is_focused { *focused = Some(view); }
             }
             PaneLayout::Terminal { index, focused: is_focused } => {
-                editor.switch(terminals[*index], Action::Replace);
+                editor.switch(terminals[*index].expect("validated terminal pane"), Action::Replace);
                 if *is_focused { *focused = Some(view); }
             }
             PaneLayout::Group { horizontal, children } => {
@@ -328,21 +377,21 @@ pub fn restore_with_terminals(
         }
     }
 
-    fn available_layout(layout: &PaneLayout, count: usize) -> Option<PaneLayout> {
+    fn available_layout(layout: &PaneLayout, terminals: &[Option<helix_view::DocumentId>]) -> Option<PaneLayout> {
         match layout {
-            PaneLayout::Terminal { index, .. } if *index >= count => None,
+            PaneLayout::Terminal { index, .. } if terminals.get(*index).is_none_or(|id| id.is_none()) => None,
             PaneLayout::Group { horizontal, children } => {
-                let mut children: Vec<_> = children.iter().filter_map(|child| available_layout(child, count)).collect();
+                let mut children: Vec<_> = children.iter().filter_map(|child| available_layout(child, terminals)).collect();
                 match children.len() { 0 => None, 1 => children.pop(), _ => Some(PaneLayout::Group { horizontal: *horizontal, children }) }
             }
             _ => Some(layout.clone()),
         }
     }
-    let layout = snapshot.layout.as_ref().and_then(|layout| available_layout(layout, terminals.len()));
+    let layout = snapshot.layout.as_ref().and_then(|layout| available_layout(layout, &terminals));
     if let Some(layout) = &layout {
         let mut focused = None;
         let view = editor.tree.focus;
-        rebuild(editor, layout, &ids, terminals, view, &mut focused);
+        rebuild(editor, layout, &ids, &terminals, view, &mut focused);
         if let Some(view) = focused { editor.focus(view); }
         fn leaves(tree: helix_view::tree::SplitTree, out: &mut Vec<helix_view::ViewId>) {
             match tree {
@@ -376,6 +425,7 @@ mod tests {
             store.insert(WorkspaceSnapshot {
                 project, documents: vec![DocumentSnapshot { path: PathBuf::from("/code/main.rs"), cursor: 12, scroll: 3, ranges: vec![(12, 8), (20, 22)], primary: 1, horizontal_offset: 4, vertical_offset: 2 }],
                 active_document: Some(0),
+                buffer_order: vec![BufferOrder::Document(0)],
                 layout: None,
             });
         }
