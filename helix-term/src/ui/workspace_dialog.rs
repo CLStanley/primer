@@ -173,7 +173,7 @@ impl Component for ClearSavedDialog {
         let x = popup.x + 2;
         let normal = theme.get("ui.text");
         let selected = theme.get("ui.menu.selected");
-        surface.set_stringn(x, popup.y + 1, format!("Clear saved workspace for {}?", self.name), (width - 4) as usize, normal);
+        surface.set_stringn(x, popup.y + 1, &format!("Clear saved workspace for {}?", self.name), (width - 4) as usize, normal);
         surface.set_stringn(x, popup.y + 2, "Open buffers and registration remain unchanged.", (width - 4) as usize, normal);
         let center = popup.x + width / 2;
         surface.set_string(center - 8, popup.y + 4, "  No  ", if !self.yes { selected } else { normal });
