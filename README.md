@@ -169,6 +169,44 @@ Primer includes PTY-backed terminal buffers that share the editor's tabs, splits
 
 Terminal Normal/Select modes support basic output navigation and copying; they are not full editable documents. Interactive applications such as lazygit and lazydocker have been tested. `btop` currently has a known rendering issue in the embedded terminal.
 
+### Project direction and scope
+
+Primer aims to combine Emacs-inspired integrated project workflows with a
+Neovim-like terminal environment while retaining Helix's selection-first
+editing model. Developers should be able to manage files and directories,
+edit code, navigate projects, perform Git operations, and work with local
+and remote terminals without leaving the editor.
+
+Prioritize functionality directly related to editing and managing files,
+directories, and development projects. General-purpose desktop environment
+features and unrelated applications such as music players are outside the
+scope of native editor functionality. The embedded terminal and planned
+configurable application launcher remain available for external tools.
+
+### Planned: architecture cleanup and reusable UI components
+
+After the intended feature implementations are complete, audit the existing
+crate boundaries, file and directory organization, and feature implementations.
+Prefer descriptive names, predictable placement, and clear responsibilities.
+Separate structural changes from behavioral changes where practical.
+
+- Identify repeated UI implementations and extract reusable components for
+  dialogs, inputs, pickers, notifications, panels, status indicators, and
+  other shared elements.
+- Reuse existing rendering primitives where appropriate. Keep feature-specific
+  application logic separate from shared presentation and interaction behavior.
+- Migrate existing consumers incrementally, removing redundant implementations
+  after verifying behavioral and visual parity.
+- Add a developer-facing component gallery (widget playground) to preview and
+  interact with shared components in isolation, including focus, selection,
+  validation, and other relevant states across multiple themes.
+- Test shared components and their consumers; measure any claimed performance
+  improvements rather than assuming code reuse improves runtime performance.
+
+The gallery is a deferred development aid, not a requirement for the current
+project sessions implementation. Final module/crate boundaries and gallery
+access mechanisms will be determined during the architectural audit.
+
 ### Planned: shared UI visual validation
 
 During the application-wide UI standardization, test the shared components
