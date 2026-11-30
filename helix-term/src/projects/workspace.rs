@@ -154,14 +154,53 @@ pub fn transition_with_terminals(
         return Err(error);
     }
     if let Some((snapshot, mounted_root)) = incoming {
-        let parked = compositor.parked_terminal_ids(target_owner);
-        sessions::restore_ordered(editor, snapshot, mounted_root, parked.len(), |editor, index| {
-            let id = editor.new_file(helix_view::editor::Action::Load);
-            let name = compositor.reattach_terminal(parked[index], id)?;
-            editor.terminal_documents.insert(id);
-            editor.terminal_names.insert(id, name);
-            Some(id)
+        let mut parked = compositor.parked_terminal_ids(target_owner);
+        // Legacy snapshots have no identities; retain their positional behavior.
+        let mut slots: Vec<Option<helix_view::DocumentId>> = if snapshot.terminals.is_empty() {
+            parked.drain(..).map(Some).collect()
+        } else {
+            snapshot.terminals.iter().map(|saved| {
+                let index = parked.iter().position(|&id| compositor.parked_terminal_identity(id) == Some(saved.identity.as_str()))?;
+                Some(parked.remove(index))
+            }).collect()
+        };
+        slots.extend(parked.into_iter().map(Some));
+        let mut warnings = Vec::new();
+        sessions::restore_ordered(editor, snapshot, mounted_root, slots.len(), |editor, index| {
+            if let Some(old_id) = slots[index] {
+                let id = editor.new_file(helix_view::editor::Action::Load);
+                let name = compositor.reattach_terminal(old_id, id)?;
+                editor.terminal_documents.insert(id);
+                editor.terminal_names.insert(id, name);
+                return Some(id);
+            }
+            let saved = snapshot.terminals.get(index)?;
+            // Restore a shell, never replay an arbitrary saved command.
+            if !matches!(&snapshot.project, ProjectIdentity::Local { .. }) {
+                warnings.push(format!("{}: remote terminal recreation is not supported yet", saved.name));
+                return None;
+            }
+            let directory = if saved.directory.is_dir() { saved.directory.as_path() } else { mounted_root };
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_owned());
+            match crate::terminal::runtime::RunningTerminal::spawn(&shell, &[], directory, 80, 24, 1000) {
+                Ok(terminal) => {
+                    let id = editor.new_file(helix_view::editor::Action::Load);
+                    editor.terminal_documents.insert(id);
+                    editor.terminal_names.insert(id, saved.name.clone());
+                    compositor.push(Box::new(crate::ui::terminal::TerminalView::new(terminal, id)
+                        .with_workspace(Some(snapshot.project.clone()), directory.to_path_buf())
+                        .with_session_identity(saved.identity.clone())));
+                    Some(id)
+                }
+                Err(error) => {
+                    warnings.push(format!("{}: {error}", saved.name));
+                    None
+                }
+            }
         })?;
+        if !warnings.is_empty() {
+            editor.set_error(format!("Some terminals could not be restored: {}", warnings.join("; ")));
+        }
     } else {
         let restored = compositor.restore_parked_terminals(editor, target_owner);
         if let Some(&id) = restored.first() {
