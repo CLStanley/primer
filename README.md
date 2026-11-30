@@ -251,7 +251,8 @@ environment, and a saved session is an optional persistent snapshot.
   discard modified documents or terminate running terminal processes.
 - Preserve live terminals across switches where safe; recreate terminal
   configuration on restart, without promising to restore running processes.
-- Provide a way to clear a saved workspace without unregistering the project.
+- Clear the active project's saved workspace without unregistering it (Space p s, dashboard s).
+- Future enhancement (outside this implementation): multiple named saved workspaces per project, with project-scoped selection and management.
 - Consolidate relevant decisions into one transition dialog. Skip irrelevant
   questions and honor automatic preferences; use notifications for progress,
   outcomes and actual errors. Preserve the original workspace on cancellation
