@@ -3062,11 +3062,18 @@ fn open_terminal_program(
     }
 
     let directory = cx.editor.active_project_root.clone().unwrap_or_else(|| current_workspace(cx));
+    let owner = cx.editor.active_project_root.as_deref().map(super::workspace_identity).transpose()?;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_owned());
     let executable = program.unwrap_or(&shell).to_owned();
     cx.jobs.callback(async move {
         Ok(job::Callback::EditorCompositor(Box::new(
             move |editor: &mut Editor, compositor: &mut Compositor| {
+                let current_owner = editor.active_project_root.as_deref().map(super::workspace_identity).transpose();
+                match current_owner {
+                    Ok(current) if current == owner => {},
+                    _ => { editor.set_error("Project changed before terminal launch; retry"); return; }
+                }
+                let mut launch_directory = directory.clone();
                 let mut executable = executable;
                 let mut directory = directory;
                 let mut arguments: Vec<String> = Vec::new();
@@ -3090,6 +3097,7 @@ fn open_terminal_program(
                                     return;
                                 }
                             }
+                            launch_directory = std::path::PathBuf::from(&path);
                             executable = "ssh".to_owned();
                             directory = std::env::temp_dir();
                         }
@@ -3110,7 +3118,7 @@ fn open_terminal_program(
                         let shell_name = std::path::Path::new(&executable).file_name().and_then(|name| name.to_str()).unwrap_or("terminal");
                         let number = editor.terminal_names.len() + 1;
                         editor.terminal_names.insert(id, format!("{shell_name} {number}"));
-                        compositor.push(Box::new(crate::ui::terminal::TerminalView::new(terminal, id)));
+                        compositor.push(Box::new(crate::ui::terminal::TerminalView::new(terminal, id).with_workspace(owner, launch_directory)));
                     },
                     Err(err) => editor.set_error(format!("Unable to open terminal: {err}")),
                 }
