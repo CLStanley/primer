@@ -39,16 +39,16 @@ pub fn inventory(editor: &Editor, root: Option<&Path>) -> Vec<WorkspaceBuffer> {
 /// Prepare a clean editor for a transition. Until terminal parking and document
 /// decisions are implemented, refuse to close any modified buffer or terminal.
 /// External files are included because the target workspace must be isolated.
-fn check_clean(editor: &Editor, root: Option<&Path>) -> Result<Vec<WorkspaceBuffer>> {
+fn check_clean(editor: &Editor, root: Option<&Path>, allow_terminals: bool) -> Result<Vec<WorkspaceBuffer>> {
     ensure!(editor.write_count == 0, "Wait for pending document writes");
     let buffers = inventory(editor, root);
     ensure!(!buffers.iter().any(|buffer| buffer.modified), "Workspace contains unsaved documents");
-    ensure!(!buffers.iter().any(|buffer| buffer.kind == BufferKind::Terminal), "Workspace contains live terminals");
+    ensure!(allow_terminals || !buffers.iter().any(|buffer| buffer.kind == BufferKind::Terminal), "Workspace contains live terminals");
     Ok(buffers)
 }
 
 pub fn prepare_clean_workspace(editor: &mut Editor, root: Option<&Path>) -> Result<()> {
-    let buffers = check_clean(editor, root)?;
+    let buffers = check_clean(editor, root, false)?;
     for buffer in buffers {
         editor.close_document(buffer.id, false)
             .map_err(|error| match error {
@@ -79,7 +79,7 @@ pub fn transition(
     store_path: &Path,
 ) -> Result<()> {
     let root = outgoing.map(|(_, root)| root);
-    check_clean(editor, root)?;
+    check_clean(editor, root, false)?;
     if let Some((snapshot, mounted_root)) = incoming {
         sessions::validate(snapshot, mounted_root)?;
     }
@@ -96,4 +96,57 @@ pub fn transition(
         sessions::restore(editor, snapshot, mounted_root)?;
     }
     Ok(())
+}
+
+/** Transition with live terminal preservation. Validate and save before detaching
+ * any PTY. The caller activates the target only after this returns successfully. */
+pub fn transition_with_terminals(
+    editor: &mut Editor,
+    compositor: &mut crate::compositor::Compositor,
+    outgoing: Option<(&ProjectIdentity, &Path)>,
+    save_outgoing: bool,
+    incoming: Option<(&WorkspaceSnapshot, &Path)>,
+    target_owner: Option<&ProjectIdentity>,
+    store_path: &Path,
+) -> Result<()> {
+    let root = outgoing.map(|(_, root)| root);
+    let owner = outgoing.map(|(identity, _)| identity);
+    let buffers = check_clean(editor, root, true)?;
+    let terminals: Vec<_> = buffers.iter().filter(|buffer| buffer.kind == BufferKind::Terminal)
+        .map(|buffer| buffer.id).collect();
+    for &id in &terminals {
+        let terminal = compositor.find_terminal_document(id)
+            .ok_or_else(|| anyhow!("Terminal component missing; transition cancelled"))?;
+        ensure!(terminal.workspace_owner() == owner, "Terminal belongs to a different workspace");
+    }
+    if let Some((snapshot, mounted_root)) = incoming {
+        sessions::validate(snapshot, mounted_root)?;
+    }
+    if save_outgoing {
+        let (identity, mounted_root) = outgoing.ok_or_else(|| anyhow!("No outgoing project to save"))?;
+        let snapshot = sessions::capture(editor, identity.clone(), mounted_root)?;
+        let mut store = SessionStore::read(store_path)?;
+        store.insert(snapshot);
+        store.save(store_path)?;
+    }
+    for id in terminals {
+        let name = editor.terminal_names.get(&id).cloned().unwrap_or_else(|| "terminal".into());
+        ensure!(compositor.park_terminal(id, name), "Terminal could not be parked");
+        if editor.close_document(id, false).is_err() {
+            if let Some(name) = compositor.reattach_terminal(id, id) {
+                editor.terminal_documents.insert(id);
+                editor.terminal_names.insert(id, name);
+            }
+            compositor.restore_parked_terminals(editor, owner);
+            return Err(anyhow!("Could not detach terminal buffer"));
+        }
+    }
+    let result = prepare_clean_workspace(editor, root).and_then(|()| {
+        if let Some((snapshot, mounted_root)) = incoming {
+            sessions::restore(editor, snapshot, mounted_root)?;
+        }
+        Ok(())
+    });
+    compositor.restore_parked_terminals(editor, if result.is_ok() { target_owner } else { owner });
+    result
 }
