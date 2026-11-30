@@ -124,7 +124,15 @@ pub fn transition_with_terminals(
     }
     if save_outgoing {
         let (identity, mounted_root) = outgoing.ok_or_else(|| anyhow!("No outgoing project to save"))?;
-        let snapshot = sessions::capture(editor, identity.clone(), mounted_root)?;
+        let mut snapshot = sessions::capture(editor, identity.clone(), mounted_root)?;
+        for &id in &terminals {
+            let terminal = compositor.find_terminal_document(id).ok_or_else(|| anyhow!("Terminal component missing"))?;
+            snapshot.terminals.push(sessions::TerminalSnapshot {
+                identity: terminal.session_identity().to_owned(),
+                name: editor.terminal_names.get(&id).cloned().unwrap_or_else(|| "terminal".into()),
+                directory: terminal.launch_directory().unwrap_or(mounted_root).to_path_buf(),
+            });
+        }
         let mut store = SessionStore::read(store_path)?;
         store.insert(snapshot);
         store.save(store_path)?;
