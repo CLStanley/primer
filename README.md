@@ -249,8 +249,15 @@ environment, and a saved session is an optional persistent snapshot.
   leave the previous snapshot unchanged when leaving a workspace.
 - Keep document saving independent from workspace saving. Never silently
   discard modified documents or terminate running terminal processes.
-- Preserve live terminals across switches where safe; recreate terminal
-  configuration on restart, without promising to restore running processes.
+- Preserve live terminal processes, output and scrollback across project switches
+  within the same Primer instance. On restart, recreate fresh shells using saved
+  terminal metadata and layout; do not replay commands or restore running processes.
+- Future enhancement (outside this implementation): optional persistent terminal
+  scrollback or session history across application restarts.
+- On application exit (including quit-all and window close), detect changes to
+  the active project workspace relative to its saved snapshot. Prompt to save,
+  leave the previous snapshot unchanged, or cancel only when needed. Keep unsaved
+  document checks independent and protect live terminals, including parked ones.
 - Clear the active project's saved workspace without unregistering it (Space p s, dashboard s).
 - Future enhancement (outside this implementation): multiple named saved workspaces per project, with project-scoped selection and management.
 - Consolidate relevant decisions into one transition dialog. Skip irrelevant
