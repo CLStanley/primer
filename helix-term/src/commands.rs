@@ -418,6 +418,7 @@ impl MappableCommand {
         primer_project_picker, "Switch remembered projects",
         primer_project_register, "Add a directory as a project",
         primer_project_clear, "Clear the active project context",
+        primer_project_clear_saved, "Clear a saved project workspace without unregistering it",
         primer_project_forget, "Forget the active project without deleting files",
         file_picker_in_current_buffer_directory, "Open file picker at current buffer's directory",
         file_picker_in_current_directory, "Open file picker at current working directory",
@@ -3675,6 +3676,18 @@ fn primer_project_register_picker(directory: PathBuf, change_remote: bool) -> an
         })();
         match result {
             Ok(project) => {
+                match typed::remote_project_context() {
+                    Ok(None) => {
+                        cx.jobs.callback(async move {
+                            Ok(Callback::EditorCompositor(Box::new(move |editor, compositor| {
+                                local_project_session_picker(editor, compositor, project);
+                            })))
+                        });
+                        return;
+                    }
+                    Err(error) => { cx.editor.set_error(error.to_string()); return; }
+                    Ok(Some(_)) => {}
+                }
                 cx.editor.active_project_root = Some(project.root.clone());
                 cx.editor.active_project_name = Some(project.name.clone());
                 cx.editor.set_status(format!("Active project: {}", project.name));
@@ -3696,17 +3709,86 @@ fn primer_project_register(cx: &mut Context) {
     }
 }
 
-/// Clear project scoping without closing or modifying any buffers.
+/// Clear local project context through the same guarded workspace transition.
 fn primer_project_clear(cx: &mut Context) {
-    if cx.editor.active_project_root.take().is_some() {
-        cx.editor.active_project_name = None;
-        cx.editor.set_status("Project context cleared");
-    } else {
+    let Some(root) = cx.editor.active_project_root.clone() else {
         cx.editor.set_status("No active project to clear");
+        return;
+    };
+    match typed::remote_project_context() {
+        Ok(Some(_)) => {
+            cx.editor.active_project_root = None;
+            cx.editor.active_project_name = None;
+            cx.editor.set_status("Project context cleared");
+            return;
+        }
+        Err(error) => { cx.editor.set_error(error.to_string()); return; }
+        Ok(None) => {}
     }
+    let name = cx.editor.active_project_name.clone().unwrap_or_else(|| root.display().to_string());
+    cx.push_layer(Box::new(ui::workspace_dialog::WorkspaceDialog::leaving_only(name, move |editor, compositor, save, _| {
+        use crate::projects::{sessions::{ProjectIdentity, SessionStore}, workspace};
+        let result = (|| -> anyhow::Result<()> {
+            anyhow::ensure!(editor.active_project_root.as_ref() == Some(&root), "Active project changed; retry");
+            let identity = ProjectIdentity::Local { root: root.clone() };
+            workspace::transition_with_terminals(editor, compositor, Some((&identity, &root)), save, None, None, &SessionStore::default_path()?)?;
+            editor.active_project_root = None;
+            editor.active_project_name = None;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => { editor.set_status("Project context cleared"); true }
+            Err(error) => { editor.set_error(format!("Project transition failed: {error:#}")); false }
+        }
+    })));
 }
 
 /// Choose any remembered project to forget, regardless of active context.
+fn workspace_identity(root: &Path) -> anyhow::Result<crate::projects::sessions::ProjectIdentity> {
+    use crate::projects::sessions::ProjectIdentity;
+    Ok(match typed::remote_project_context()? {
+        None => ProjectIdentity::Local { root: root.to_path_buf() },
+        Some((destination, remote, mount)) => ProjectIdentity::Remote {
+            destination, root: remote.join(root.strip_prefix(&mount)?),
+        },
+    })
+}
+
+fn primer_project_clear_saved(cx: &mut Context) {
+    use crate::projects::sessions::SessionStore;
+    let Some(root) = cx.editor.active_project_root.clone() else {
+        ui::notification::notify(cx.jobs, ui::notification::Severity::Info, "Saved workspace", "No active project".to_owned());
+        return;
+    };
+    let result = (|| -> anyhow::Result<_> {
+        let identity = workspace_identity(&root)?;
+        let path = SessionStore::default_path()?;
+        let store = SessionStore::read(&path)?;
+        Ok((identity, path, store))
+    })();
+    let (identity, path, store) = match result {
+        Ok(value) => value,
+        Err(error) => { cx.editor.set_error(error.to_string()); return; }
+    };
+    if store.get(&identity).is_none() {
+        ui::notification::notify(cx.jobs, ui::notification::Severity::Info, "Saved workspace", "No saved workspace for the active project".to_owned());
+        return;
+    }
+    let name = cx.editor.active_project_name.clone().unwrap_or_else(|| root.display().to_string());
+    cx.push_layer(Box::new(ui::workspace_dialog::ClearSavedDialog::new(name, move |editor| {
+        let result = (|| -> anyhow::Result<()> {
+            anyhow::ensure!(editor.active_project_root.as_ref() == Some(&root) && workspace_identity(&root)? == identity, "Active project changed; retry");
+            let mut store = SessionStore::read(&path)?;
+            store.clear(&identity);
+            store.save(&path)
+        })();
+        match result {
+            Ok(()) => editor.set_status("Saved workspace cleared; open buffers unchanged"),
+            Err(error) => editor.set_error(error.to_string()),
+        }
+    })));
+}
+
 fn primer_project_forget(cx: &mut Context) {
     use crate::projects::registry::ProjectRegistry;
     let registry_path = match ProjectRegistry::default_path() {
@@ -3750,7 +3832,12 @@ fn primer_project_forget(cx: &mut Context) {
                     }
                     let result = (|| -> anyhow::Result<()> {
                         let mut registry = ProjectRegistry::read(&path)?;
+                        let identity = workspace_identity(&root)?;
+                        let session_path = crate::projects::sessions::SessionStore::default_path()?;
+                        let mut store = crate::projects::sessions::SessionStore::read(&session_path)?;
                         forget_scoped_project(&mut registry, &root)?;
+                        store.clear(&identity);
+                        store.save(&session_path)?;
                         registry.save(&path)
                     })();
                     match result {
@@ -3777,6 +3864,52 @@ fn primer_project_forget(cx: &mut Context) {
 }
 
 /// Pick a previously visited Git repository or manually added directory.
+/// Local project picker transition. Remote lifecycle remains unchanged for now.
+fn local_project_session_picker(editor: &mut helix_view::Editor, compositor: &mut crate::compositor::Compositor, project: crate::projects::Project) {
+    use crate::projects::{sessions::{ProjectIdentity, SessionStore}, workspace};
+    if editor.active_project_root.as_ref() == Some(&project.root) { return; }
+    let result = (|| -> anyhow::Result<_> {
+        let path = SessionStore::default_path()?;
+        let store = SessionStore::read(&path)?;
+        let identity = ProjectIdentity::Local { root: project.root.clone() };
+        Ok((path, store.get(&identity).cloned()))
+    })();
+    let (path, incoming) = match result {
+        Ok(value) => value,
+        Err(error) => { editor.set_error(format!("Could not read project sessions: {error}")); return; }
+    };
+    let outgoing = editor.active_project_root.clone();
+    let leaving = editor.active_project_name.clone().or_else(|| outgoing.as_ref().map(|root| root.display().to_string()));
+    let opening = project.name.clone();
+    let has_snapshot = incoming.is_some();
+    let skip = outgoing.is_none() && !has_snapshot && editor.write_count == 0
+        && editor.documents().all(|doc| doc.path().is_none() && !doc.is_modified() && !editor.terminal_documents.contains(&doc.id()));
+    let confirm = move |editor: &mut helix_view::Editor, compositor: &mut crate::compositor::Compositor, save: bool, restore: bool| {
+            if editor.active_project_root != outgoing {
+                editor.set_error("Active project changed; retry the transition");
+                return false;
+            }
+            let identity = outgoing.as_ref().map(|root| ProjectIdentity::Local { root: root.clone() });
+            let previous = identity.as_ref().zip(outgoing.as_deref());
+            let target = if restore { incoming.as_ref().map(|snapshot| (snapshot, project.root.as_path())) } else { None };
+            let target_owner = ProjectIdentity::Local { root: project.root.clone() };
+            match workspace::transition_with_terminals(editor, compositor, previous, save, target, Some(&target_owner), &path) {
+                Ok(()) => {
+                    editor.active_project_root = Some(project.root.clone());
+                    editor.active_project_name = Some(project.name.clone());
+                    editor.set_status(format!("Active project: {}", project.name));
+                }
+                Err(error) => editor.set_error(format!("Project transition failed: {error:#}")),
+            }
+            false
+    };
+    if skip {
+        confirm(editor, compositor, false, false);
+    } else {
+        compositor.push(Box::new(crate::ui::workspace_dialog::WorkspaceDialog::new(leaving, opening, has_snapshot, confirm)));
+    }
+}
+
 fn primer_project_picker(cx: &mut Context) {
     cx.callback.push(Box::new(|compositor, cx| open_project_picker(compositor, cx, false)));
 }
@@ -3853,7 +3986,16 @@ fn open_project_picker(compositor: &mut crate::compositor::Compositor, cx: &mut 
             cx.editor.set_error(format!("Could not update recent projects: {error}"));
             return;
         }
-        // Switching project context leaves unrelated buffers and terminals intact.
+        if !connected {
+            let project = project.clone();
+            cx.jobs.callback(async move {
+                Ok(Callback::EditorCompositor(Box::new(move |editor, compositor| {
+                    local_project_session_picker(editor, compositor, project);
+                })))
+            });
+            return;
+        }
+        // Remote project context remains unchanged until SSH lifecycle integration.
         cx.editor.active_project_root = Some(project.root.clone());
         cx.editor.active_project_name = Some(project.name.clone());
         cx.editor.set_status(format!("Active project: {} · Space f f to browse files", project.name));

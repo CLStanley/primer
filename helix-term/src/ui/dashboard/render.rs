@@ -34,6 +34,7 @@ impl DashboardAction {
             Self::AddProject => "Register project",
             Self::ForgetProject => "Forget project",
             Self::ClearProject => "Clear active project",
+            Self::ClearSavedWorkspace => "Clear saved workspace",
             Self::Help => "Keybind help",
             Self::NewFile => "New file",
             Self::Quit => "Quit",
@@ -59,6 +60,7 @@ impl DashboardAction {
             Self::AddProject => 'b',
             Self::ForgetProject => 'x',
             Self::ClearProject => 'c',
+            Self::ClearSavedWorkspace => 's',
             Self::Help => '?',
             Self::NewFile => 'n',
             Self::Quit => 'q',
@@ -213,6 +215,7 @@ pub fn render_dashboard(
                 ("b", "Register project", Some(DashboardAction::AddProject)),
                 ("x", "Forget project", Some(DashboardAction::ForgetProject)),
                 ("c", "Clear active project", Some(DashboardAction::ClearProject)),
+                ("s", "Clear saved workspace", Some(DashboardAction::ClearSavedWorkspace)),
             ],
         ),
         (
