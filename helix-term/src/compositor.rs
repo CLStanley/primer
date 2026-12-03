@@ -221,6 +221,20 @@ impl Compositor {
         restored
     }
 
+    /// End owned PTY children on application shutdown, including parked sessions.
+    pub fn shutdown_terminals(&mut self) {
+        for layer in self.layers.iter_mut().chain(self.parked_terminals.iter_mut().map(|(_, layer)| layer)) {
+            if let Some(terminal) = layer.as_any_mut().downcast_mut::<crate::ui::terminal::TerminalView>() {
+                let process = terminal.terminal_mut();
+                if !matches!(process.try_wait(), Ok(Some(_))) {
+                    if let Err(error) = process.kill() {
+                        log::warn!("Could not terminate terminal child: {error}");
+                    }
+                }
+            }
+        }
+    }
+
     pub fn has_live_terminals(&self) -> bool {
         !self.parked_terminals.is_empty() || self.layers.iter().any(|layer| {
             layer.as_any().is::<crate::ui::terminal::TerminalView>()
