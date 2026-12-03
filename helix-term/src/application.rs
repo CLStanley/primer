@@ -248,6 +248,7 @@ impl Application {
             signal::SIGUSR1,
             signal::SIGTERM,
             signal::SIGINT,
+            signal::SIGHUP,
         ])
         .context("build signal handler")?;
 
@@ -340,8 +341,16 @@ impl Application {
                         return false;
                     };
                 }
-                Some(event) = input_stream.next() => {
-                    self.handle_terminal_events(event).await;
+                event = input_stream.next() => {
+                    match event {
+                        Some(Ok(event)) => self.handle_terminal_events(Ok(event)).await,
+                        Some(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => {},
+                        Some(Err(error)) => {
+                            log::warn!("Terminal input disconnected: {error}");
+                            return false;
+                        }
+                        None => return false,
+                    }
                 }
                 Some(callback) = self.jobs.callbacks.recv() => {
                     if let Some(job) = self.jobs.handle_callback(&mut self.editor, &mut self.compositor, Ok(Some(callback))) {
@@ -583,8 +592,10 @@ impl Application {
                 self.refresh_config();
                 self.render().await;
             }
-            signal::SIGTERM | signal::SIGINT => {
-                self.restore_term().unwrap();
+            signal::SIGTERM | signal::SIGINT | signal::SIGHUP => {
+                // No interactive prompt is safe after a terminal hangup.
+                // Preserve the last explicitly saved workspace.
+                log::info!("External shutdown signal: {signal}");
                 return false;
             }
             _ => unreachable!(),
@@ -1346,7 +1357,9 @@ impl Application {
 
         let close_errs = self.close().await;
 
-        self.restore_term()?;
+        if let Err(error) = self.restore_term() {
+            log::warn!("Could not restore outer terminal during shutdown: {error}");
+        }
 
         for err in close_errs {
             self.editor.exit_code = 1;
@@ -1376,6 +1389,7 @@ impl Application {
             errs.push(err);
         }
 
+        self.compositor.shutdown_terminals();
         self.editor.close_language_servers(None).await;
 
         errs
