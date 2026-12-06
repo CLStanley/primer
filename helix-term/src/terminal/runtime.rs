@@ -135,6 +135,10 @@ impl RunningTerminal {
         self.output_closed
     }
 
+    pub fn working_directory(&self) -> Option<std::path::PathBuf> {
+        self.process.working_directory()
+    }
+
     pub fn try_wait(&mut self) -> Result<Option<portable_pty::ExitStatus>> {
         self.process.try_wait()
     }
@@ -148,6 +152,32 @@ impl RunningTerminal {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tracks_shell_directory_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let mut terminal = RunningTerminal::spawn(
+            "sh", &["-c", "cd nested && printf primer-cwd-ready && read line"],
+            root.path(), 80, 24, 100,
+        ).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let expected = nested.canonicalize().unwrap();
+        let mut matched = false;
+        while Instant::now() < deadline {
+            terminal.drain_output().unwrap();
+            if terminal.screen().text_snapshot().contains("primer-cwd-ready")
+                && terminal.working_directory().as_ref() == Some(&expected) {
+                matched = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = terminal.kill();
+        assert!(matched, "PTY child directory was not detected");
+    }
 
     #[test]
     fn connects_shell_output_to_screen() {
