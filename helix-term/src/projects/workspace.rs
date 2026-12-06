@@ -212,7 +212,13 @@ pub fn capture_live(editor: &Editor, compositor: &mut crate::compositor::Composi
         snapshot.terminals.push(sessions::TerminalSnapshot {
             identity: terminal.session_identity().to_owned(),
             name: editor.terminal_names.get(&id).cloned().unwrap_or_else(|| "terminal".into()),
-            directory: terminal.launch_directory().unwrap_or(mounted_root).to_path_buf(),
+            directory: if matches!(identity, ProjectIdentity::Local { .. }) {
+                terminal.terminal().working_directory()
+                    .unwrap_or_else(|| terminal.launch_directory().unwrap_or(mounted_root).to_path_buf())
+            } else {
+                // A local SSH client's cwd is not the remote shell's cwd.
+                terminal.launch_directory().unwrap_or(mounted_root).to_path_buf()
+            },
         });
     }
 
