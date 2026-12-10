@@ -19,6 +19,9 @@ use tui::buffer::Buffer;
 pub struct TerminalView {
     terminal: RunningTerminal,
     document_id: helix_view::DocumentId,
+    workspace_owner: Option<crate::projects::sessions::ProjectIdentity>,
+    launch_directory: Option<std::path::PathBuf>,
+    session_identity: String,
     last_size: Option<(u16, u16)>,
     error: Option<String>,
     input_mode: TerminalInputMode,
@@ -37,6 +40,9 @@ impl TerminalView {
         Self {
             terminal,
             document_id,
+            workspace_owner: None,
+            launch_directory: None,
+            session_identity: new_session_identity(),
             last_size: None,
             error: None,
             input_mode: TerminalInputMode::Terminal,
@@ -48,6 +54,39 @@ impl TerminalView {
             selection_anchor: None,
             terminal_selection: None,
         }
+    }
+
+    /// Record workspace ownership independently of focus and temporary SSH mounts.
+    pub fn with_workspace(mut self, owner: Option<crate::projects::sessions::ProjectIdentity>, directory: std::path::PathBuf) -> Self {
+        self.workspace_owner = owner;
+        self.launch_directory = Some(directory);
+        self
+    }
+
+    /// Rebind the same running PTY to a newly created editor document.
+    pub fn rebind_document(&mut self, id: helix_view::DocumentId) {
+        self.document_id = id;
+    }
+
+    pub fn poll_output(&mut self) {
+        if let Err(error) = self.terminal.drain_output() {
+            self.error = Some(error.to_string());
+        }
+    }
+
+    pub fn workspace_owner(&self) -> Option<&crate::projects::sessions::ProjectIdentity> {
+        self.workspace_owner.as_ref()
+    }
+
+    pub fn session_identity(&self) -> &str { &self.session_identity }
+
+    pub fn with_session_identity(mut self, identity: String) -> Self {
+        self.session_identity = identity;
+        self
+    }
+
+    pub fn launch_directory(&self) -> Option<&std::path::Path> {
+        self.launch_directory.as_deref()
     }
 
     /// Convert the visible VT grid to a Rope with one line per screen row.
@@ -536,6 +575,7 @@ impl Component for TerminalView {
                                                 | "command_palette"
                                                 | "buffer_picker"
                                                 | "primer_buffer_new"
+                                                | "primer_project_picker"
                                                 | "primer_agenda"
                                                 | "primer_terminal"
                                                 | "primer_terminal_hsplit"
@@ -680,9 +720,7 @@ impl Component for TerminalView {
                 }
             }
         }
-        if let Err(err) = self.terminal.drain_output() {
-            self.error = Some(err.to_string());
-        }
+        self.poll_output();
         render_terminal(
             self.terminal.screen(),
             area,
@@ -995,4 +1033,12 @@ impl Component for TerminalRenameDialog {
             style,
         );
     }
+}
+
+// Independent of document IDs, which change when a terminal is reattached.
+fn new_session_identity() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!("{timestamp:x}-{:x}-{:x}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
 }

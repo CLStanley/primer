@@ -140,6 +140,8 @@ fn quit(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow
             CloseError::DoesNotExist => anyhow::anyhow!("Buffer no longer exists"),
             CloseError::SaveError(err) => err,
         })?;
+    } else if cx.editor.tree.views().count() == 1 {
+        return quit_all_impl(cx, false);
     } else {
         cx.editor.close(view!(cx.editor).id);
     }
@@ -153,6 +155,7 @@ fn force_quit(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> 
     }
 
     cx.block_try_flush_writes()?;
+    if cx.editor.tree.views().count() == 1 { return quit_all_impl(cx, true); }
     cx.editor.close(view!(cx.editor).id);
 
     Ok(())
@@ -1073,12 +1076,56 @@ fn quit_all_impl(cx: &mut compositor::Context, force: bool) -> anyhow::Result<()
         buffers_remaining_impl(cx.editor)?;
     }
 
-    // close all views
-    let views: Vec<_> = cx.editor.tree.views().map(|(view, _)| view.id).collect();
-    for view_id in views {
-        cx.editor.close(view_id);
-    }
+    cx.jobs.callback(async move {
+        Ok(job::Callback::EditorCompositor(Box::new(move |editor, compositor| {
+            if let Err(error) = request_workspace_quit(editor, compositor, force) {
+                editor.set_error(format!("Cannot quit: {error:#}"));
+            }
+        })))
+    });
+    Ok(())
+}
 
+fn close_all_views(editor: &mut Editor) {
+    let views: Vec<_> = editor.tree.views().map(|(view, _)| view.id).collect();
+    for view_id in views { editor.close(view_id); }
+}
+
+fn request_workspace_quit(editor: &mut Editor, compositor: &mut Compositor, force: bool) -> anyhow::Result<()> {
+    use crate::projects::{sessions::SessionStore, workspace};
+    if !force { buffers_remaining_impl(editor)?; }
+    anyhow::ensure!(editor.write_count == 0, "Wait for pending document writes");
+    let root = editor.active_project_root.clone();
+    let pending = if let Some(root) = &root {
+        let identity = super::workspace_identity(root)?;
+        let path = SessionStore::default_path()?;
+        let store = SessionStore::read(&path)?;
+        let snapshot = workspace::capture_live(editor, compositor, &identity, root)?;
+        workspace::has_changed(&snapshot, store.get(&identity)).then_some((path, snapshot))
+    } else { None };
+    let live = compositor.has_live_terminals();
+    if pending.is_none() && !live {
+        close_all_views(editor);
+        return Ok(());
+    }
+    let name = pending.as_ref().map(|_| editor.active_project_name.clone().unwrap_or_else(|| "current project".into()));
+    compositor.push(Box::new(crate::ui::workspace_dialog::QuitWorkspaceDialog::new(name, live, move |editor, save| {
+        let result = (|| -> anyhow::Result<()> {
+            anyhow::ensure!(editor.active_project_root == root, "Active project changed; retry quit");
+            anyhow::ensure!(editor.write_count == 0, "Wait for pending document writes");
+            if !force { buffers_remaining_impl(editor)?; }
+            if save {
+                if let Some((path, snapshot)) = pending {
+                    let mut store = SessionStore::read(&path)?;
+                    store.insert(snapshot);
+                    store.save(&path)?;
+                }
+            }
+            close_all_views(editor);
+            Ok(())
+        })();
+        if let Err(error) = result { editor.set_error(format!("Cannot quit: {error:#}")); }
+    })));
     Ok(())
 }
 
@@ -3062,11 +3109,18 @@ fn open_terminal_program(
     }
 
     let directory = cx.editor.active_project_root.clone().unwrap_or_else(|| current_workspace(cx));
+    let owner = cx.editor.active_project_root.as_deref().map(super::workspace_identity).transpose()?;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_owned());
     let executable = program.unwrap_or(&shell).to_owned();
     cx.jobs.callback(async move {
         Ok(job::Callback::EditorCompositor(Box::new(
             move |editor: &mut Editor, compositor: &mut Compositor| {
+                let current_owner = editor.active_project_root.as_deref().map(super::workspace_identity).transpose();
+                match current_owner {
+                    Ok(current) if current == owner => {},
+                    _ => { editor.set_error("Project changed before terminal launch; retry"); return; }
+                }
+                let mut launch_directory = directory.clone();
                 let mut executable = executable;
                 let mut directory = directory;
                 let mut arguments: Vec<String> = Vec::new();
@@ -3090,6 +3144,7 @@ fn open_terminal_program(
                                     return;
                                 }
                             }
+                            launch_directory = std::path::PathBuf::from(&path);
                             executable = "ssh".to_owned();
                             directory = std::env::temp_dir();
                         }
@@ -3110,7 +3165,7 @@ fn open_terminal_program(
                         let shell_name = std::path::Path::new(&executable).file_name().and_then(|name| name.to_str()).unwrap_or("terminal");
                         let number = editor.terminal_names.len() + 1;
                         editor.terminal_names.insert(id, format!("{shell_name} {number}"));
-                        compositor.push(Box::new(crate::ui::terminal::TerminalView::new(terminal, id)));
+                        compositor.push(Box::new(crate::ui::terminal::TerminalView::new(terminal, id).with_workspace(owner, launch_directory)));
                     },
                     Err(err) => editor.set_error(format!("Unable to open terminal: {err}")),
                 }

@@ -18,6 +18,7 @@ pub(crate) mod statusline;
 mod text;
 mod text_decorations;
 pub mod terminal;
+pub mod workspace_dialog;
 
 use crate::compositor::Compositor;
 use crate::filter_picker_entry;
