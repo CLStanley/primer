@@ -283,12 +283,24 @@ environment, and a saved session is an optional persistent snapshot.
 - Isolate project buffers and restore document order, active buffer, cursor
   and scroll positions, splits, and terminal names and working directories.
 - Use stable local paths or remote host/path identities, not temporary mounts.
-- Offer restore or fresh start when opening a saved session, and save or
-  leave the previous snapshot unchanged when leaving a workspace.
+- Support multiple named workspaces per project, each with a stable identity
+  independent of its display name. A project has at most one optional default
+  workspace, which restores automatically when the project opens; without a
+  default, a clean workspace opens on the dashboard. A default designation can
+  be removed without deleting the workspace, and a clean workspace can always
+  be opened explicitly.
+- The workspace picker (Space p w) is scoped to the active project and opens,
+  renames, deletes, and manages the default of saved workspaces. Workspaces
+  switch without switching projects.
+- When leaving a changed named workspace, offer updating it, saving it as a new
+  workspace, discarding the layout changes, or cancelling. When leaving a
+  changed unnamed workspace, offer naming and saving it, leaving without saving,
+  or cancelling. No confirmation appears when workspace metadata has not changed.
 - Keep document saving independent from workspace saving. Never silently
   discard modified documents or terminate running terminal processes.
-- Preserve live terminal processes, output and scrollback across project switches
-  within the same Primer instance. On restart, recreate fresh shells using saved
+- Preserve live terminal processes, output and scrollback across project and
+  workspace switches within the same Primer instance, associating terminals with
+  individual workspace identities. On restart, recreate fresh shells using saved
   terminal metadata and layout; do not replay commands or restore running processes.
 - Future enhancement (outside this implementation): optional persistent terminal
   scrollback or session history across application restarts.
@@ -297,7 +309,6 @@ environment, and a saved session is an optional persistent snapshot.
   leave the previous snapshot unchanged, or cancel only when needed. Keep unsaved
   document checks independent and protect live terminals, including parked ones.
 - Clear the active project's saved workspace without unregistering it (Space p s, dashboard s).
-- Future enhancement (outside this implementation): multiple named saved workspaces per project, with project-scoped selection and management.
 - Consolidate relevant decisions into one transition dialog. Skip irrelevant
   questions and honor automatic preferences; use notifications for progress,
   outcomes and actual errors. Preserve the original workspace on cancellation
@@ -308,8 +319,8 @@ Proposed configuration (not implemented):
 ```toml
 [editor.project-sessions]
 enabled = true
-on-open = "ask"  # ask, restore, fresh
-on-close = "ask" # ask, save, discard
+on-open = "default"  # restore the default workspace; clean workspace when none
+on-close = "ask"     # ask, save, discard
 ```
 
 Apply the lifecycle consistently to switching, clearing projects, SSH

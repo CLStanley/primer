@@ -3,36 +3,61 @@ use helix_view::{graphics::Rect, keyboard::{KeyCode, KeyModifiers}, editor::UiBo
 use tui::{buffer::Buffer, widgets::{Block, BorderType, Widget}};
 
 const ID: &str = "primer-workspace-transition";
-type Confirm = Box<dyn FnOnce(&mut helix_view::Editor, &mut crate::compositor::Compositor, bool, bool) -> bool>;
 
+/// What to persist for a changed workspace when leaving it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaveDecision {
+    /// Overwrite the saved workspace being left.
+    Update,
+    /// Persist the current layout as a new workspace; the name is requested separately.
+    SaveAsNew,
+    /// Leave without persisting.
+    Discard,
+}
+
+type Confirm = Box<dyn FnOnce(&mut helix_view::Editor, &mut crate::compositor::Compositor, Option<LeaveDecision>)>;
+
+/// Guarded transition dialogue. The incoming workspace is decided by the caller
+/// (default workspaces restore automatically), so only the outgoing workspace
+/// needs confirmation, and only when its metadata has changed.
 pub struct WorkspaceDialog {
-    leaving: Option<String>,
+    title: &'static str,
+    action: &'static str,
+    leaving: Option<(String, bool)>,
     opening: Option<String>,
-    has_snapshot: bool,
-    save: bool,
-    restore: bool,
     focus: usize,
     confirm: Option<Confirm>,
 }
 
 impl WorkspaceDialog {
-    pub fn new(leaving: Option<String>, opening: String, has_snapshot: bool,
-        confirm: impl FnOnce(&mut helix_view::Editor, &mut crate::compositor::Compositor, bool, bool) -> bool + 'static) -> Self {
-        Self { save: leaving.is_some(), restore: has_snapshot, leaving, opening: Some(opening),
-            has_snapshot, focus: 0, confirm: Some(Box::new(confirm)) }
+    pub fn new(title: &'static str, action: &'static str, leaving: Option<(String, bool)>, opening: Option<String>,
+        confirm: impl FnOnce(&mut helix_view::Editor, &mut crate::compositor::Compositor, Option<LeaveDecision>) + 'static) -> Self {
+        Self { title, action, leaving, opening, focus: 0, confirm: Some(Box::new(confirm)) }
     }
 
-    pub fn leaving_only(leaving: String, confirm: impl FnOnce(&mut helix_view::Editor, &mut crate::compositor::Compositor, bool, bool) -> bool + 'static) -> Self {
-        Self { leaving: Some(leaving), opening: None, has_snapshot: false, save: true, restore: false, focus: 0, confirm: Some(Box::new(confirm)) }
+    fn decisions(&self) -> &'static [LeaveDecision] {
+        // Indexed by the leaving section's option position.
+        if self.leaving.as_ref().is_some_and(|(_, named)| *named) {
+            &[LeaveDecision::Update, LeaveDecision::SaveAsNew, LeaveDecision::Discard]
+        } else {
+            &[LeaveDecision::SaveAsNew, LeaveDecision::Discard]
+        }
     }
 
-    fn fields(&self) -> Vec<u8> {
-        let mut fields = Vec::new();
-        if self.leaving.is_some() { fields.push(0); }
-        if self.has_snapshot { fields.push(1); }
-        fields.extend([2, 3]);
-        fields
+    fn option_label(&self, index: usize) -> &'static str {
+        if self.leaving.as_ref().is_some_and(|(_, named)| *named) {
+            ["Update workspace", "Save as new workspace\u{2026}", "Discard changes"][index]
+        } else {
+            ["Name and save\u{2026}", "Leave without saving"][index]
+        }
     }
+
+    /// Focus positions: leaving options first, then the action, then cancel.
+    fn field_count(&self) -> usize {
+        self.leaving.as_ref().map_or(0, |(_, named)| usize::from(*named) + 2) + 2
+    }
+
+    fn action_focus(&self) -> usize { self.field_count() - 2 }
 }
 
 impl Component for WorkspaceDialog {
@@ -40,39 +65,34 @@ impl Component for WorkspaceDialog {
 
     fn handle_event(&mut self, event: &Event, _: &mut Context) -> EventResult {
         let Event::Key(key) = event else { return EventResult::Consumed(None); };
-        let fields = self.fields();
-        let field = fields[self.focus];
+        let count = self.field_count();
+        let leaving = self.leaving.as_ref().map_or(0, |(_, named)| usize::from(*named) + 2);
         match key.code {
             KeyCode::Esc => return EventResult::Consumed(Some(Box::new(|compositor, _| { compositor.remove(ID); }))),
-            KeyCode::Enter => {
-                let confirm = if field == 3 { None } else { self.confirm.take() };
-                let (save, restore) = (self.save, self.restore);
+            // Confirm from any row except Cancel; a leave option's selection carries over.
+            KeyCode::Enter if self.focus != self.action_focus() + 1 => {
+                let confirm = self.confirm.take();
+                let decision = (self.focus < leaving).then(|| self.decisions()[self.focus]);
                 return EventResult::Consumed(Some(Box::new(move |compositor, cx| {
                     compositor.remove(ID);
-                    if let Some(confirm) = confirm {
-                        if confirm(cx.editor, compositor, save, restore) {
-                            compositor.push(Box::new(crate::ui::dashboard::Dashboard::new()));
-                        }
-                    }
+                    if let Some(confirm) = confirm { confirm(cx.editor, compositor, decision); }
                 })));
             }
-            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => self.focus = (self.focus + fields.len() - 1) % fields.len(),
-            KeyCode::Tab | KeyCode::Down => self.focus = (self.focus + 1) % fields.len(),
-            KeyCode::Up => self.focus = (self.focus + fields.len() - 1) % fields.len(),
-            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => match field {
-                0 => self.save = !self.save,
-                1 => self.restore = !self.restore,
-                2 => self.focus = fields.len() - 1,
-                3 => self.focus = fields.len() - 2,
-                _ => {}
-            },
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => self.focus = (self.focus + count - 1) % count,
+            KeyCode::Tab | KeyCode::Down => self.focus = (self.focus + 1) % count,
+            KeyCode::Up => self.focus = (self.focus + count - 1) % count,
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if self.focus < leaving => {
+                let step = if matches!(key.code, KeyCode::Left) || key.modifiers.contains(KeyModifiers::SHIFT) { leaving - 1 } else { 1 };
+                self.focus = (self.focus + step) % leaving;
+            }
             _ => {}
         }
         EventResult::Consumed(None)
     }
 
     fn render(&mut self, area: Rect, surface: &mut Buffer, cx: &mut Context) {
-        let height = (if self.opening.is_some() { 8 } else { 6 }) + if self.leaving.is_some() { 5 } else { 0 } + if self.has_snapshot { 3 } else { 0 };
+        let leaving_rows = self.leaving.as_ref().map_or(0, |(_, named)| 2 + usize::from(*named) + 2);
+        let height = (3 + leaving_rows + usize::from(self.opening.is_some()) * 2) as u16;
         let width = area.width.saturating_sub(4).min(72);
         if width < 24 || area.height < height { return; }
         let popup = Rect::new(area.x + (area.width - width) / 2,
@@ -84,9 +104,8 @@ impl Component for WorkspaceDialog {
             UiBorderStyle::Rounded => BorderType::Rounded,
             UiBorderStyle::Double => BorderType::Double,
         };
-        Block::bordered().title(if self.opening.is_some() { " Switch Project " } else { " Clear Project " }).border_type(border)
+        Block::bordered().title(format!(" {} ", self.title)).border_type(border)
             .border_style(theme.get("ui.window")).render(popup, surface);
-        let field = self.fields()[self.focus];
         let mut y = popup.y + 1;
         let mut line = |text: &str, style: &str| {
             let text: String = text.chars().take(width.saturating_sub(4) as usize).collect();
@@ -96,27 +115,109 @@ impl Component for WorkspaceDialog {
         let normal = "ui.text";
         let selected = "ui.menu.selected";
         let rule = "─".repeat(width.saturating_sub(4) as usize);
-        if let Some(name) = &self.leaving {
+        if let Some((name, named)) = &self.leaving {
             line(&format!("Leaving: {name}"), "ui.text.focus");
-            line("What should happen to the current workspace?", normal);
-            line(&format!("{} Save current workspace", if self.save { "(*)" } else { "( )" }), if field == 0 && self.save { selected } else { normal });
-            line(&format!("{} Keep previous saved workspace", if !self.save { "(*)" } else { "( )" }), if field == 0 && !self.save { selected } else { normal });
+            line(if *named { "What should happen to this workspace?" } else { "This workspace is not named yet." }, normal);
+            for index in 0..self.decisions().len() {
+                let chosen = self.focus == index;
+                line(&format!("{} {}", if chosen { "(*)"} else { "( )"}, self.option_label(index)),
+                    if chosen { selected } else { normal });
+            }
             line(&rule, "ui.window");
         }
         if let Some(opening) = &self.opening {
-        line(&format!("Opening: {opening}"), "ui.text.focus");
-        if self.has_snapshot {
-            line("How should this workspace be opened?", normal);
-            line(&format!("{} Restore saved workspace", if self.restore { "(*)" } else { "( )" }), if field == 1 && self.restore { selected } else { normal });
-            line(&format!("{} Start with an empty workspace", if !self.restore { "(*)" } else { "( )" }), if field == 1 && !self.restore { selected } else { normal });
-        } else {
-            line("Start with an empty workspace", normal);
+            line(&format!("Opening: {opening}"), "ui.text.focus");
+            line(&rule, "ui.window");
         }
-        line(&rule, "ui.window");
+        let action = self.action_focus();
+        line(&format!("  {}", self.action), if self.focus == action { selected } else { normal });
+        line("  Cancel", if self.focus == action + 1 { selected } else { normal });
+        line("Tab: Next   Enter: Confirm", normal);
+    }
+}
+
+const ACTION_ID: &str = "primer-workspace-action";
+
+/// Action to perform on a saved workspace selected in the workspace picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceAction {
+    Open,
+    Rename,
+    SetDefault,
+    UnsetDefault,
+    Delete,
+}
+
+type ActionConfirm = Box<dyn FnOnce(&mut helix_view::Editor, &mut crate::compositor::Compositor, WorkspaceAction)>;
+
+pub struct WorkspaceActionDialog {
+    name: String,
+    is_default: bool,
+    choice: usize,
+    confirm: Option<ActionConfirm>,
+}
+
+impl WorkspaceActionDialog {
+    pub fn new(name: String, is_default: bool, confirm: impl FnOnce(&mut helix_view::Editor, &mut crate::compositor::Compositor, WorkspaceAction) + 'static) -> Self {
+        Self { name, is_default, choice: 0, confirm: Some(Box::new(confirm)) }
+    }
+
+    fn choices(&self) -> Vec<(&'static str, Option<WorkspaceAction>)> {
+        let mut choices = vec![("Open", Some(WorkspaceAction::Open)), ("Rename\u{2026}", Some(WorkspaceAction::Rename))];
+        choices.push((if self.is_default { "Unset as default" } else { "Set as default" },
+            Some(if self.is_default { WorkspaceAction::UnsetDefault } else { WorkspaceAction::SetDefault })));
+        choices.push(("Delete\u{2026}", Some(WorkspaceAction::Delete)));
+        choices.push(("Cancel", None));
+        choices
+    }
+}
+
+impl Component for WorkspaceActionDialog {
+    fn id(&self) -> Option<&'static str> { Some(ACTION_ID) }
+
+    fn handle_event(&mut self, event: &Event, _: &mut Context) -> EventResult {
+        let Event::Key(key) = event else { return EventResult::Consumed(None); };
+        let choices = self.choices();
+        let count = choices.len();
+        match key.code {
+            KeyCode::Esc => EventResult::Consumed(Some(Box::new(|compositor, _| { compositor.remove(ACTION_ID); }))),
+            KeyCode::Enter => {
+                let action = choices[self.choice].1;
+                let confirm = if action.is_some() { self.confirm.take() } else { None };
+                EventResult::Consumed(Some(Box::new(move |compositor, cx| {
+                    compositor.remove(ACTION_ID);
+                    if let (Some(confirm), Some(action)) = (confirm, action) { confirm(cx.editor, compositor, action); }
+                })))
+            }
+            KeyCode::Left | KeyCode::Up => { self.choice = (self.choice + count - 1) % count; EventResult::Consumed(None) }
+            KeyCode::Right | KeyCode::Down | KeyCode::Tab => { self.choice = (self.choice + 1) % count; EventResult::Consumed(None) }
+            _ => EventResult::Consumed(None),
         }
-        line(if self.opening.is_some() { "  Switch Project" } else { "  Clear Project" }, if field == 2 { selected } else { normal });
-        line("  Cancel", if field == 3 { selected } else { normal });
-        line("Tab: Next   Left/Right: Choose   Enter: Confirm", normal);
+    }
+
+    fn render(&mut self, area: Rect, surface: &mut Buffer, cx: &mut Context) {
+        let width = area.width.saturating_sub(4).min(68);
+        let height = 10;
+        if width < 24 || area.height < height { return; }
+        let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
+        let theme = &cx.editor.theme;
+        surface.clear_with(popup, theme.get("ui.background"));
+        let border = match cx.editor.config().border_style {
+            UiBorderStyle::Square => BorderType::Plain,
+            UiBorderStyle::Rounded => BorderType::Rounded,
+            UiBorderStyle::Double => BorderType::Double,
+        };
+        Block::bordered().title(" Workspace ").border_type(border)
+            .border_style(theme.get("ui.window")).render(popup, surface);
+        let x = popup.x + 2;
+        let normal = theme.get("ui.text");
+        let selected = theme.get("ui.menu.selected");
+        surface.set_stringn(x, popup.y + 1, &format!("Workspace: {}", self.name), (width - 4) as usize, normal);
+        for (index, (label, _)) in self.choices().iter().enumerate() {
+            surface.set_stringn(x, popup.y + 3 + index as u16, label, (width - 4) as usize,
+                if index == self.choice { selected } else { normal });
+        }
+        surface.set_stringn(x, popup.y + 8, "Tab: Choose   Enter: Confirm   Esc: Cancel", (width - 4) as usize, normal);
     }
 }
 
@@ -168,13 +269,13 @@ impl Component for ClearSavedDialog {
             UiBorderStyle::Rounded => BorderType::Rounded,
             UiBorderStyle::Double => BorderType::Double,
         };
-        Block::bordered().title(" Clear Saved Workspace ").border_type(border)
+        Block::bordered().title(" Delete Saved Workspace ").border_type(border)
             .border_style(theme.get("ui.window")).render(popup, surface);
         let x = popup.x + 2;
         let normal = theme.get("ui.text");
         let selected = theme.get("ui.menu.selected");
-        surface.set_stringn(x, popup.y + 1, &format!("Clear saved workspace for {}?", self.name), (width - 4) as usize, normal);
-        surface.set_stringn(x, popup.y + 2, "Open buffers and registration remain unchanged.", (width - 4) as usize, normal);
+        surface.set_stringn(x, popup.y + 1, &format!("Delete saved workspace {}?", self.name), (width - 4) as usize, normal);
+        surface.set_stringn(x, popup.y + 2, "Open buffers and project registration remain unchanged.", (width - 4) as usize, normal);
         let center = popup.x + width / 2;
         surface.set_string(center - 8, popup.y + 4, "  No  ", if !self.yes { selected } else { normal });
         surface.set_string(center + 2, popup.y + 4, " Yes ", if self.yes { selected } else { normal });

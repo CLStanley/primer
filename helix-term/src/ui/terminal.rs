@@ -19,7 +19,7 @@ use tui::buffer::Buffer;
 pub struct TerminalView {
     terminal: RunningTerminal,
     document_id: helix_view::DocumentId,
-    workspace_owner: Option<crate::projects::sessions::ProjectIdentity>,
+    workspace_owner: Option<crate::projects::sessions::WorkspaceRef>,
     launch_directory: Option<std::path::PathBuf>,
     session_identity: String,
     last_size: Option<(u16, u16)>,
@@ -57,7 +57,7 @@ impl TerminalView {
     }
 
     /// Record workspace ownership independently of focus and temporary SSH mounts.
-    pub fn with_workspace(mut self, owner: Option<crate::projects::sessions::ProjectIdentity>, directory: std::path::PathBuf) -> Self {
+    pub fn with_workspace(mut self, owner: Option<crate::projects::sessions::WorkspaceRef>, directory: std::path::PathBuf) -> Self {
         self.workspace_owner = owner;
         self.launch_directory = Some(directory);
         self
@@ -74,7 +74,7 @@ impl TerminalView {
         }
     }
 
-    pub fn workspace_owner(&self) -> Option<&crate::projects::sessions::ProjectIdentity> {
+    pub fn workspace_owner(&self) -> Option<&crate::projects::sessions::WorkspaceRef> {
         self.workspace_owner.as_ref()
     }
 

@@ -67,29 +67,65 @@ pub fn prepare_clean_workspace(editor: &mut Editor, root: Option<&Path>) -> Resu
     Ok(())
 }
 
-use super::sessions::{self, ProjectIdentity, SessionStore, WorkspaceSnapshot};
+use super::sessions::{self, ProjectIdentity, SessionStore, WorkspaceId, WorkspaceRef, WorkspaceSnapshot};
+
+/// What to persist for the outgoing workspace before leaving it.
+#[derive(Debug, Clone)]
+pub enum WorkspaceSave {
+    /// Leave without persisting.
+    Skip,
+    /// Overwrite the saved workspace with the same identity.
+    Update,
+    /// Persist under a new identity, optionally named.
+    New(WorkspaceId, Option<String>),
+}
+
+/// Persist a captured snapshot under the requested save mode. An update keeps
+/// the saved workspace's display metadata; a new workspace never inherits it.
+pub fn persist(
+    identity: &ProjectIdentity,
+    workspace: &WorkspaceId,
+    save: &WorkspaceSave,
+    snapshot: WorkspaceSnapshot,
+    store_path: &Path,
+) -> Result<()> {
+    let mut store = SessionStore::read(store_path)?;
+    let mut snapshot = snapshot;
+    match save {
+        WorkspaceSave::Skip => return Ok(()),
+        // An update keeps the saved workspace's display metadata.
+        WorkspaceSave::Update => {
+            if let Some(existing) = store.get_workspace(identity, workspace) {
+                snapshot.name = existing.name.clone();
+                snapshot.is_default = existing.is_default;
+            }
+        }
+        WorkspaceSave::New(_, name) => snapshot.name = name.clone(),
+    }
+    store.insert(snapshot);
+    store.save(store_path)
+}
 
 /// The caller chooses whether to save the outgoing snapshot and restore the
 /// incoming one. Project activation itself remains the caller's responsibility.
 pub fn transition(
     editor: &mut Editor,
-    outgoing: Option<(&ProjectIdentity, &Path)>,
-    save_outgoing: bool,
+    outgoing: Option<(&ProjectIdentity, &WorkspaceId, &Path)>,
+    save: WorkspaceSave,
     incoming: Option<(&WorkspaceSnapshot, &Path)>,
     store_path: &Path,
 ) -> Result<()> {
-    let root = outgoing.map(|(_, root)| root);
+    let root = outgoing.map(|(_, _, root)| root);
     check_clean(editor, root, false)?;
     if let Some((snapshot, mounted_root)) = incoming {
         sessions::validate(snapshot, mounted_root)?;
     }
-    if save_outgoing {
-        let (identity, mounted_root) = outgoing
-            .ok_or_else(|| anyhow!("No outgoing project to save"))?;
-        let snapshot = sessions::capture(editor, identity.clone(), mounted_root)?;
-        let mut store = SessionStore::read(store_path)?;
-        store.insert(snapshot);
-        store.save(store_path)?;
+    if !matches!(save, WorkspaceSave::Skip) {
+        let (identity, workspace, mounted_root) = outgoing
+            .ok_or_else(|| anyhow!("No outgoing workspace to save"))?;
+        let workspace = match &save { WorkspaceSave::New(workspace, _) => workspace, _ => workspace };
+        let snapshot = sessions::capture(editor, identity.clone(), workspace.clone(), mounted_root)?;
+        persist(identity, workspace, &save, snapshot, store_path)?;
     }
     prepare_clean_workspace(editor, root)?;
     if let Some((snapshot, mounted_root)) = incoming {
@@ -103,31 +139,30 @@ pub fn transition(
 pub fn transition_with_terminals(
     editor: &mut Editor,
     compositor: &mut crate::compositor::Compositor,
-    outgoing: Option<(&ProjectIdentity, &Path)>,
-    save_outgoing: bool,
+    outgoing: Option<(&ProjectIdentity, &WorkspaceId, &Path)>,
+    save: WorkspaceSave,
     incoming: Option<(&WorkspaceSnapshot, &Path)>,
-    target_owner: Option<&ProjectIdentity>,
+    target_owner: Option<&WorkspaceRef>,
     store_path: &Path,
 ) -> Result<()> {
-    let root = outgoing.map(|(_, root)| root);
-    let owner = outgoing.map(|(identity, _)| identity);
+    let root = outgoing.map(|(_, _, root)| root);
+    let owner = outgoing.map(|(identity, workspace, _)| WorkspaceRef::new(identity.clone(), workspace.clone()));
     let buffers = check_clean(editor, root, true)?;
     let terminals: Vec<_> = buffers.iter().filter(|buffer| buffer.kind == BufferKind::Terminal)
         .map(|buffer| buffer.id).collect();
     for &id in &terminals {
         let terminal = compositor.find_terminal_document(id)
             .ok_or_else(|| anyhow!("Terminal component missing; transition cancelled"))?;
-        ensure!(terminal.workspace_owner() == owner, "Terminal belongs to a different workspace");
+        ensure!(terminal.workspace_owner() == owner.as_ref(), "Terminal belongs to a different workspace");
     }
     if let Some((snapshot, mounted_root)) = incoming {
         sessions::validate(snapshot, mounted_root)?;
     }
-    if save_outgoing {
-        let (identity, mounted_root) = outgoing.ok_or_else(|| anyhow!("No outgoing project to save"))?;
-        let snapshot = capture_live(editor, compositor, identity, mounted_root)?;
-        let mut store = SessionStore::read(store_path)?;
-        store.insert(snapshot);
-        store.save(store_path)?;
+    if !matches!(save, WorkspaceSave::Skip) {
+        let (identity, workspace, mounted_root) = outgoing.ok_or_else(|| anyhow!("No outgoing workspace to save"))?;
+        let workspace = match &save { WorkspaceSave::New(workspace, _) => workspace, _ => workspace };
+        let snapshot = capture_live(editor, compositor, identity, workspace, mounted_root)?;
+        persist(identity, workspace, &save, snapshot, store_path)?;
     }
     for id in terminals {
         let name = editor.terminal_names.get(&id).cloned().unwrap_or_else(|| "terminal".into());
@@ -137,12 +172,12 @@ pub fn transition_with_terminals(
                 editor.terminal_documents.insert(id);
                 editor.terminal_names.insert(id, name);
             }
-            compositor.restore_parked_terminals(editor, owner);
+            compositor.restore_parked_terminals(editor, owner.as_ref());
             return Err(anyhow!("Could not detach terminal buffer"));
         }
     }
     if let Err(error) = prepare_clean_workspace(editor, root) {
-        compositor.restore_parked_terminals(editor, owner);
+        compositor.restore_parked_terminals(editor, owner.as_ref());
         return Err(error);
     }
     if let Some((snapshot, mounted_root)) = incoming {
@@ -180,7 +215,7 @@ pub fn transition_with_terminals(
                     editor.terminal_documents.insert(id);
                     editor.terminal_names.insert(id, saved.name.clone());
                     compositor.push(Box::new(crate::ui::terminal::TerminalView::new(terminal, id)
-                        .with_workspace(Some(snapshot.project.clone()), directory.to_path_buf())
+                        .with_workspace(Some(WorkspaceRef::new(snapshot.project.clone(), snapshot.workspace.clone())), directory.to_path_buf())
                         .with_session_identity(saved.identity.clone())));
                     Some(id)
                 }
@@ -203,12 +238,13 @@ pub fn transition_with_terminals(
 }
 
 /// Capture workspace metadata without closing buffers or changing terminal state.
-pub fn capture_live(editor: &Editor, compositor: &mut crate::compositor::Compositor, identity: &ProjectIdentity, mounted_root: &Path) -> Result<WorkspaceSnapshot> {
+pub fn capture_live(editor: &Editor, compositor: &mut crate::compositor::Compositor, identity: &ProjectIdentity, workspace: &WorkspaceId, mounted_root: &Path) -> Result<WorkspaceSnapshot> {
     let terminals: Vec<_> = editor.documents().filter(|doc| editor.terminal_documents.contains(&doc.id())).map(|doc| doc.id()).collect();
-    let mut snapshot = sessions::capture(editor, identity.clone(), mounted_root)?;
+    let owner = WorkspaceRef::new(identity.clone(), workspace.clone());
+    let mut snapshot = sessions::capture(editor, identity.clone(), workspace.clone(), mounted_root)?;
     for &id in &terminals {
         let terminal = compositor.find_terminal_document(id).ok_or_else(|| anyhow!("Terminal component missing"))?;
-        ensure!(terminal.workspace_owner() == Some(identity), "Terminal belongs to a different workspace");
+        ensure!(terminal.workspace_owner() == Some(&owner), "Terminal belongs to a different workspace");
         snapshot.terminals.push(sessions::TerminalSnapshot {
             identity: terminal.session_identity().to_owned(),
             name: editor.terminal_names.get(&id).cloned().unwrap_or_else(|| "terminal".into()),
@@ -225,10 +261,71 @@ pub fn capture_live(editor: &Editor, compositor: &mut crate::compositor::Composi
     Ok(snapshot)
 }
 
-/// Compare only persisted metadata, not document contents or terminal output.
+/// Compare only persisted layout state, not document contents, terminal output
+/// or display metadata such as the workspace name and default designation.
 pub fn has_changed(snapshot: &WorkspaceSnapshot, previous: Option<&WorkspaceSnapshot>) -> bool {
     match previous {
-        Some(previous) => snapshot != previous,
+        Some(previous) => snapshot.layout_state() != previous.layout_state(),
         None => !snapshot.documents.is_empty() || !snapshot.terminals.is_empty(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::projects::sessions::{BufferOrder, DocumentSnapshot, PaneLayout, ProjectIdentity, TerminalSnapshot, WorkspaceId};
+
+    fn document(path: &str) -> DocumentSnapshot {
+        DocumentSnapshot { path: path.into(), cursor: 0, scroll: 0, ranges: Vec::new(), primary: 0, horizontal_offset: 0, vertical_offset: 0 }
+    }
+
+    fn snapshot(documents: Vec<DocumentSnapshot>, terminals: Vec<TerminalSnapshot>, layout: Option<PaneLayout>) -> WorkspaceSnapshot {
+        let buffer_order = documents.iter().enumerate().map(|(index, _)| BufferOrder::Document(index)).collect();
+        WorkspaceSnapshot {
+            project: ProjectIdentity::Local { root: "/code".into() },
+            workspace: WorkspaceId::new(),
+            name: None,
+            is_default: false,
+            documents,
+            active_document: None,
+            buffer_order,
+            terminals,
+            layout,
+        }
+    }
+
+    #[test]
+    fn display_metadata_does_not_count_as_change() {
+        let saved = snapshot(vec![document("/code/main.rs")], Vec::new(), None);
+        let mut live = saved.clone();
+        live.name = Some("renamed".into());
+        live.is_default = true;
+        assert!(!has_changed(&live, Some(&saved)));
+        // A workspace that was never saved only counts as changed when it holds buffers.
+        assert!(!has_changed(&snapshot(Vec::new(), Vec::new(), None), None));
+        assert!(has_changed(&saved, None));
+    }
+
+    #[test]
+    fn layout_and_buffer_changes_are_detected() {
+        let saved = snapshot(vec![document("/code/main.rs")], Vec::new(), None);
+        let mut more_documents = saved.clone();
+        more_documents.documents.push(document("/code/other.rs"));
+        assert!(has_changed(&more_documents, Some(&saved)));
+        let mut moved_cursor = saved.clone();
+        moved_cursor.documents[0].cursor = 7;
+        assert!(has_changed(&moved_cursor, Some(&saved)));
+        let terminal = TerminalSnapshot { identity: "t1".into(), name: "shell".into(), directory: "/code".into() };
+        let with_terminal = snapshot(Vec::new(), vec![terminal], None);
+        assert!(has_changed(&with_terminal, Some(&saved)));
+        let layout = Some(PaneLayout::Group { horizontal: true, children: vec![
+            PaneLayout::Pane { document: document("/code/main.rs"), focused: true },
+            PaneLayout::Pane { document: document("/code/other.rs"), focused: false },
+        ]});
+        let mut split = saved.clone();
+        split.documents.push(document("/code/other.rs"));
+        split.layout = layout;
+        assert!(has_changed(&split, Some(&saved)));
+        assert!(!has_changed(&split, Some(&split)));
     }
 }

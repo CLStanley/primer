@@ -5,13 +5,55 @@ use serde::{Deserialize, Serialize};
 
 use super::registry::ProjectRegistry;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum ProjectIdentity {
     Local { root: PathBuf },
     Remote { destination: String, root: PathBuf },
+}
+
+/// Stable workspace identity, independent of its display name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WorkspaceId(String);
+
+impl WorkspaceId {
+    pub fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        Self(format!("{timestamp:x}-{:x}-{:x}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
+    }
+
+    pub fn as_str(&self) -> &str { &self.0 }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        anyhow::ensure!(!text.is_empty() && text.len() <= 64 && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "Invalid workspace identity");
+        Ok(Self(text.to_owned()))
+    }
+}
+
+impl Default for WorkspaceId {
+    fn default() -> Self { Self::new() }
+}
+
+impl std::fmt::Display for WorkspaceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+/// A workspace within a project, used to scope live terminal ownership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceRef {
+    pub project: ProjectIdentity,
+    pub workspace: WorkspaceId,
+}
+
+impl WorkspaceRef {
+    pub fn new(project: ProjectIdentity, workspace: WorkspaceId) -> Self {
+        Self { project, workspace }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +93,11 @@ pub struct TerminalSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
     pub project: ProjectIdentity,
+    pub workspace: WorkspaceId,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
     pub documents: Vec<DocumentSnapshot>,
     pub active_document: Option<usize>,
     #[serde(default)]
@@ -61,10 +108,40 @@ pub struct WorkspaceSnapshot {
     pub layout: Option<PaneLayout>,
 }
 
+/// Persisted layout state, excluding display metadata (name, default) that
+/// live capture cannot know. Used for change detection.
+pub type LayoutState = (Vec<DocumentSnapshot>, Option<usize>, Vec<BufferOrder>, Vec<TerminalSnapshot>, Option<PaneLayout>);
+
+impl WorkspaceSnapshot {
+    pub fn layout_state(&self) -> LayoutState {
+        (self.documents.clone(), self.active_document, self.buffer_order.clone(), self.terminals.clone(), self.layout.clone())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SessionStore {
     version: u32,
     sessions: Vec<WorkspaceSnapshot>,
+}
+
+/// Version 1 stored a single unnamed snapshot per project.
+#[derive(Debug, Deserialize)]
+struct LegacyStore {
+    version: u32,
+    sessions: Vec<LegacySnapshot>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacySnapshot {
+    project: ProjectIdentity,
+    documents: Vec<DocumentSnapshot>,
+    active_document: Option<usize>,
+    #[serde(default)]
+    buffer_order: Vec<BufferOrder>,
+    #[serde(default)]
+    terminals: Vec<TerminalSnapshot>,
+    #[serde(default)]
+    layout: Option<PaneLayout>,
 }
 
 impl Default for SessionStore {
@@ -84,20 +161,83 @@ impl SessionStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error.into()),
         };
-        let store: Self = serde_json::from_slice(&bytes).context("Invalid project session store")?;
-        anyhow::ensure!(store.version == VERSION, "Unsupported project session version: {}", store.version);
-        Ok(store)
+        #[derive(Deserialize)]
+        struct Version { version: u32 }
+        let header: Version = serde_json::from_slice(&bytes).context("Invalid project session store")?;
+        match header.version {
+            VERSION => serde_json::from_slice(&bytes).context("Invalid project session store"),
+            1 => {
+                let legacy: LegacyStore = serde_json::from_slice(&bytes).context("Invalid project session store")?;
+                anyhow::ensure!(legacy.version == 1);
+                // Migrated workspaces keep their data and become the project default.
+                Ok(Self { version: VERSION, sessions: legacy.sessions.into_iter().map(|snapshot| WorkspaceSnapshot {
+                    workspace: WorkspaceId::new(),
+                    name: None,
+                    is_default: true,
+                    project: snapshot.project,
+                    documents: snapshot.documents,
+                    active_document: snapshot.active_document,
+                    buffer_order: snapshot.buffer_order,
+                    terminals: snapshot.terminals,
+                    layout: snapshot.layout,
+                }).collect() })
+            }
+            version => anyhow::bail!("Unsupported project session version: {version}"),
+        }
     }
 
-    pub fn get(&self, project: &ProjectIdentity) -> Option<&WorkspaceSnapshot> {
-        self.sessions.iter().find(|session| &session.project == project)
+    pub fn workspaces(&self, project: &ProjectIdentity) -> Vec<&WorkspaceSnapshot> {
+        self.sessions.iter().filter(|session| &session.project == project).collect()
     }
 
+    pub fn get_workspace(&self, project: &ProjectIdentity, workspace: &WorkspaceId) -> Option<&WorkspaceSnapshot> {
+        self.sessions.iter().find(|session| &session.project == project && session.workspace == *workspace)
+    }
+
+    /// The single optional default workspace of a project.
+    pub fn default_workspace(&self, project: &ProjectIdentity) -> Option<&WorkspaceSnapshot> {
+        self.workspaces(project).into_iter().find(|session| session.is_default)
+    }
+
+    /// Replace the workspace with the same identity. A default snapshot clears
+    /// any other default of the same project.
     pub fn insert(&mut self, snapshot: WorkspaceSnapshot) {
-        self.clear(&snapshot.project);
+        self.sessions.retain(|session| !(session.project == snapshot.project && session.workspace == snapshot.workspace));
+        if snapshot.is_default {
+            for session in self.sessions.iter_mut().filter(|session| session.project == snapshot.project) {
+                session.is_default = false;
+            }
+        }
         self.sessions.push(snapshot);
     }
 
+    /// Designate one workspace as default, or remove the designation with `None`.
+    pub fn set_default(&mut self, project: &ProjectIdentity, workspace: Option<&WorkspaceId>) -> Result<()> {
+        if let Some(workspace) = workspace {
+            anyhow::ensure!(self.get_workspace(project, workspace).is_some(), "Unknown workspace");
+        }
+        for session in self.sessions.iter_mut().filter(|session| session.project == *project) {
+            session.is_default = workspace.is_some_and(|workspace| &session.workspace == workspace);
+        }
+        Ok(())
+    }
+
+    pub fn rename(&mut self, project: &ProjectIdentity, workspace: &WorkspaceId, name: String) -> Result<()> {
+        anyhow::ensure!(!name.trim().is_empty(), "Workspace name cannot be empty");
+        let session = self.sessions.iter_mut()
+            .find(|session| session.project == *project && session.workspace == *workspace)
+            .ok_or_else(|| anyhow::anyhow!("Unknown workspace"))?;
+        session.name = Some(name);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, project: &ProjectIdentity, workspace: &WorkspaceId) -> bool {
+        let count = self.sessions.len();
+        self.sessions.retain(|session| !(session.project == *project && session.workspace == *workspace));
+        self.sessions.len() != count
+    }
+
+    /// Remove every saved workspace of a project.
     pub fn clear(&mut self, project: &ProjectIdentity) {
         self.sessions.retain(|session| &session.project != project);
     }
@@ -118,6 +258,7 @@ impl SessionStore {
 pub fn capture(
     editor: &helix_view::Editor,
     project: ProjectIdentity,
+    workspace: WorkspaceId,
     mounted_root: &Path,
 ) -> Result<WorkspaceSnapshot> {
     let root = match &project {
@@ -200,7 +341,7 @@ pub fn capture(
         }
     }
     let layout = capture_layout(editor, editor.tree.split_tree(), root, mounted_root);
-    Ok(WorkspaceSnapshot { project, documents, active_document, buffer_order, terminals: Vec::new(), layout })
+    Ok(WorkspaceSnapshot { project, workspace, name: None, is_default: false, documents, active_document, buffer_order, terminals: Vec::new(), layout })
 }
 
 fn validate_layout(layout: &PaneLayout, documents: &[DocumentSnapshot], depth: usize) -> Result<usize> {
@@ -428,6 +569,20 @@ pub fn restore_ordered(
 mod tests {
     use super::*;
 
+    fn snapshot(project: ProjectIdentity, workspace: WorkspaceId) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            project,
+            workspace,
+            name: None,
+            is_default: false,
+            documents: vec![DocumentSnapshot { path: PathBuf::from("/code/main.rs"), cursor: 12, scroll: 3, ranges: vec![(12, 8), (20, 22)], primary: 1, horizontal_offset: 4, vertical_offset: 2 }],
+            active_document: Some(0),
+            buffer_order: vec![BufferOrder::Document(0)],
+            terminals: Vec::new(),
+            layout: None,
+        }
+    }
+
     #[test]
     fn round_trip_and_clear_are_identity_scoped() {
         let directory = tempfile::tempdir().unwrap();
@@ -436,22 +591,17 @@ mod tests {
         let local = ProjectIdentity::Local { root: PathBuf::from("/code") };
         let remote = ProjectIdentity::Remote { destination: "user@host".into(), root: PathBuf::from("/code") };
         for project in [local.clone(), remote.clone()] {
-            store.insert(WorkspaceSnapshot {
-                project, documents: vec![DocumentSnapshot { path: PathBuf::from("/code/main.rs"), cursor: 12, scroll: 3, ranges: vec![(12, 8), (20, 22)], primary: 1, horizontal_offset: 4, vertical_offset: 2 }],
-                active_document: Some(0),
-                buffer_order: vec![BufferOrder::Document(0)],
-                terminals: Vec::new(),
-                layout: None,
-            });
+            store.insert(snapshot(project, WorkspaceId::new()));
         }
         store.save(&path).unwrap();
         let mut restored = SessionStore::read(&path).unwrap();
-        assert_eq!(restored.get(&local), store.get(&local));
+        let local_workspace = restored.workspaces(&local).first().unwrap().workspace.clone();
+        assert_eq!(restored.get_workspace(&local, &local_workspace), store.get_workspace(&local, &local_workspace));
         restored.clear(&local);
         restored.save(&path).unwrap();
         let restored = SessionStore::read(&path).unwrap();
-        assert!(restored.get(&local).is_none());
-        assert!(restored.get(&remote).is_some());
+        assert!(restored.workspaces(&local).first().is_none());
+        assert!(restored.workspaces(&remote).first().is_some());
     }
 
     #[test]
@@ -463,5 +613,74 @@ mod tests {
             assert!(SessionStore::read(&path).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), data);
         }
+    }
+
+    #[test]
+    fn multiple_workspaces_per_project_with_single_default() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let mut store = SessionStore::read(&path).unwrap();
+        let project = ProjectIdentity::Local { root: PathBuf::from("/code") };
+        let first = WorkspaceId::new();
+        let second = WorkspaceId::new();
+        let mut default = snapshot(project.clone(), first.clone());
+        default.is_default = true;
+        store.insert(default);
+        store.insert(snapshot(project.clone(), second.clone()));
+        // Inserting another default clears the previous designation.
+        let mut also_default = snapshot(project.clone(), second.clone());
+        also_default.is_default = true;
+        store.insert(also_default);
+        assert_eq!(store.default_workspace(&project).unwrap().workspace, second);
+        store.set_default(&project, Some(&first)).unwrap();
+        assert_eq!(store.default_workspace(&project).unwrap().workspace, first);
+        // Removing the designation keeps the workspace.
+        store.set_default(&project, None).unwrap();
+        assert!(store.default_workspace(&project).is_none());
+        assert!(store.get_workspace(&project, &first).is_some());
+        // Renaming is scoped to one workspace and rejects empty names.
+        store.rename(&project, &first, "main".into()).unwrap();
+        assert_eq!(store.get_workspace(&project, &first).unwrap().name.as_deref(), Some("main"));
+        assert!(store.rename(&project, &first, "  ".into()).is_err());
+        assert!(store.rename(&project, &second, String::new()).is_err());
+        assert!(store.set_default(&project, Some(&WorkspaceId::new())).is_err());
+        // Deleting one workspace leaves the others intact.
+        assert!(store.remove(&project, &first));
+        assert!(!store.remove(&project, &first));
+        assert!(store.get_workspace(&project, &second).is_some());
+        store.save(&path).unwrap();
+        let restored = SessionStore::read(&path).unwrap();
+        assert_eq!(restored.workspaces(&project).len(), 1);
+        assert_eq!(restored.get_workspace(&project, &second).unwrap().name, None);
+    }
+
+    #[test]
+    fn version_one_snapshots_migrate_without_losing_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let project = ProjectIdentity::Local { root: PathBuf::from("/code") };
+        let legacy = serde_json::json!({
+            "version": 1,
+            "sessions": [{
+                "project": { "kind": "local", "root": "/code" },
+                "documents": [{ "path": "/code/main.rs", "cursor": 12, "scroll": 3, "ranges": [[12, 8]], "primary": 0, "horizontal_offset": 1, "vertical_offset": 2 }],
+                "active_document": 0,
+                "buffer_order": [{ "kind": "document", "index": 0 }],
+                "terminals": [],
+                "layout": null,
+            }],
+        });
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let store = SessionStore::read(&path).unwrap();
+        let migrated = store.workspaces(&project).first().expect("migrated workspace").clone();
+        assert_eq!(migrated.documents, vec![DocumentSnapshot { path: PathBuf::from("/code/main.rs"), cursor: 12, scroll: 3, ranges: vec![(12, 8)], primary: 0, horizontal_offset: 1, vertical_offset: 2 }]);
+        assert_eq!(migrated.active_document, Some(0));
+        assert_eq!(migrated.name, None);
+        // The migrated workspace becomes the default so reopening restores it.
+        assert_eq!(store.default_workspace(&project).unwrap().workspace, migrated.workspace);
+        // Re-saving persists the current version without further loss.
+        store.save(&path).unwrap();
+        let restored = SessionStore::read(&path).unwrap();
+        assert_eq!(restored.workspaces(&project).first(), Some(&migrated));
     }
 }

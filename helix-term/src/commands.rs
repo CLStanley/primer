@@ -293,7 +293,7 @@ impl MappableCommand {
 
     pub fn feature_enabled(&self, features: &helix_view::editor::FeatureConfig) -> bool {
         let name = self.name();
-        if name.starts_with("primer_project_") { features.projects }
+        if name.starts_with("primer_project_") || name.starts_with("primer_workspace_") { features.projects }
         else if name.starts_with("primer_notes_") || name.starts_with("primer_agenda") { features.notes }
         else if name.starts_with("ssh-") { features.remote_ssh && cfg!(target_os = "linux") }
         else { true }
@@ -418,7 +418,8 @@ impl MappableCommand {
         primer_project_picker, "Switch remembered projects",
         primer_project_register, "Add a directory as a project",
         primer_project_clear, "Clear the active project context",
-        primer_project_clear_saved, "Clear a saved project workspace without unregistering it",
+        primer_project_clear_saved, "Delete the saved workspace of the active project without unregistering it",
+        primer_workspace_picker, "Open, rename, or manage workspaces of the active project",
         primer_project_forget, "Forget the active project without deleting files",
         file_picker_in_current_buffer_directory, "Open file picker at current buffer's directory",
         file_picker_in_current_directory, "Open file picker at current working directory",
@@ -3690,6 +3691,9 @@ fn primer_project_register_picker(directory: PathBuf, change_remote: bool) -> an
                 }
                 cx.editor.active_project_root = Some(project.root.clone());
                 cx.editor.active_project_name = Some(project.name.clone());
+                // Remote activation does not transition workspaces; start a clean unnamed one.
+                cx.editor.active_workspace = Some(crate::projects::sessions::WorkspaceId::new().to_string());
+                cx.editor.active_workspace_name = None;
                 cx.editor.set_status(format!("Active project: {}", project.name));
             }
             Err(error) => cx.editor.set_error(format!("Could not add project: {error}")),
@@ -3709,6 +3713,145 @@ fn primer_project_register(cx: &mut Context) {
     }
 }
 
+/// Stable identity of the active workspace, when a project is active.
+fn active_workspace_id(editor: &Editor) -> Option<crate::projects::sessions::WorkspaceId> {
+    editor.active_workspace.as_deref()
+        .and_then(|workspace| crate::projects::sessions::WorkspaceId::parse(workspace).ok())
+}
+
+/// Live reference to the current workspace, used to scope terminal ownership.
+fn current_workspace_ref(editor: &Editor) -> anyhow::Result<Option<crate::projects::sessions::WorkspaceRef>> {
+    use crate::projects::sessions::WorkspaceRef;
+    let Some(root) = editor.active_project_root.as_deref() else { return Ok(None); };
+    let project = workspace_identity(root)?;
+    let workspace = active_workspace_id(editor).ok_or_else(|| anyhow!("Active workspace has no identity"))?;
+    Ok(Some(WorkspaceRef::new(project, workspace)))
+}
+
+/// Whether the live workspace differs from its saved metadata. A failed capture
+/// counts as changed so the leave confirmation is never skipped by accident.
+fn workspace_changed(editor: &Editor, compositor: &mut Compositor,
+    identity: &crate::projects::sessions::ProjectIdentity, workspace: &crate::projects::sessions::WorkspaceId,
+    root: &Path) -> bool {
+    use crate::projects::{sessions::SessionStore, workspace};
+    let store = SessionStore::read(&SessionStore::default_path().unwrap_or_default()).unwrap_or_default();
+    match workspace::capture_live(editor, compositor, identity, workspace, root) {
+        Ok(snapshot) => workspace::has_changed(&snapshot, store.get_workspace(identity, workspace)),
+        Err(_) => true,
+    }
+}
+
+/// Outcome applied after a successful workspace transition.
+#[derive(Clone)]
+enum TransitionOutcome {
+    /// Activate a project, restoring its incoming workspace when present.
+    ActivateProject { root: PathBuf, name: String },
+    /// Switch workspace within the current project.
+    SwitchWorkspace,
+    /// Clear the project and workspace context.
+    Clear,
+}
+
+/// Everything needed to run a guarded workspace transition. Cloned so a naming
+/// prompt can defer the transition until a name is entered.
+#[derive(Clone)]
+struct TransitionRequest {
+    store_path: PathBuf,
+    /// Outgoing context the transition is only valid for.
+    outgoing_root: Option<PathBuf>,
+    outgoing: Option<(crate::projects::sessions::ProjectIdentity, crate::projects::sessions::WorkspaceId, PathBuf)>,
+    incoming: Option<(crate::projects::sessions::WorkspaceSnapshot, PathBuf)>,
+    target: Option<crate::projects::sessions::WorkspaceRef>,
+    outcome: TransitionOutcome,
+}
+
+fn apply_transition_outcome(editor: &mut Editor, compositor: &mut Compositor, request: &TransitionRequest) {
+    use crate::projects::sessions::WorkspaceId;
+    match &request.outcome {
+        TransitionOutcome::ActivateProject { root, name } => {
+            editor.active_project_root = Some(root.clone());
+            editor.active_project_name = Some(name.clone());
+            editor.set_status(format!("Active project: {name}"));
+        }
+        TransitionOutcome::SwitchWorkspace => {
+            editor.set_status(match request.incoming.as_ref().map(|(snapshot, _)| snapshot.name.as_deref()) {
+                Some(Some(name)) => format!("Workspace: {name}"),
+                _ => "Clean workspace".to_owned(),
+            });
+        }
+        TransitionOutcome::Clear => editor.clear_project_context(),
+    }
+    if !matches!(request.outcome, TransitionOutcome::Clear) {
+        match request.incoming.as_ref().map(|(snapshot, _)| snapshot) {
+            Some(snapshot) => {
+                editor.active_workspace = Some(snapshot.workspace.to_string());
+                editor.active_workspace_name = snapshot.name.clone();
+            }
+            // A clean workspace gets a fresh unnamed identity.
+            None => {
+                editor.active_workspace = Some(WorkspaceId::new().to_string());
+                editor.active_workspace_name = None;
+            }
+        }
+    }
+    // Opening without a saved workspace lands on the dashboard.
+    if request.incoming.is_none() {
+        compositor.push(Box::new(ui::dashboard::Dashboard::new()));
+    }
+}
+
+fn run_workspace_transition(editor: &mut Editor, compositor: &mut Compositor, request: TransitionRequest,
+    save: crate::projects::workspace::WorkspaceSave) {
+    use crate::projects::workspace;
+    let result = (|| -> anyhow::Result<()> {
+        anyhow::ensure!(editor.active_project_root == request.outgoing_root, "Active project changed; retry the transition");
+        if let (Some(root), Some((identity, _, _))) = (request.outgoing_root.as_deref(), request.outgoing.as_ref()) {
+            anyhow::ensure!(workspace_identity(root)? == *identity, "Project context changed; retry the transition");
+        }
+        let outgoing = request.outgoing.as_ref().map(|(identity, workspace, root)| (identity, workspace, root.as_path()));
+        let incoming = request.incoming.as_ref().map(|(snapshot, root)| (snapshot, root.as_path()));
+        workspace::transition_with_terminals(editor, compositor, outgoing, save, incoming, request.target.as_ref(), &request.store_path)
+    })();
+    match result {
+        Ok(()) => apply_transition_outcome(editor, compositor, &request),
+        Err(error) => editor.set_error(format!("Workspace transition failed: {error:#}")),
+    }
+}
+
+/// Run a transition requested while leaving a changed workspace. "Save as new"
+/// defers the transition until a name is entered.
+fn leave_workspace_transition(editor: &mut Editor, compositor: &mut Compositor, request: TransitionRequest,
+    decision: Option<ui::workspace_dialog::LeaveDecision>, project_name: &str) {
+    use crate::projects::{sessions::WorkspaceId, workspace::WorkspaceSave};
+    match decision {
+        Some(ui::workspace_dialog::LeaveDecision::SaveAsNew) => {
+            prompt_workspace_name(editor, compositor, format!("Name new workspace for {project_name}:"),
+                move |editor, compositor, name| {
+                    run_workspace_transition(editor, compositor, request, WorkspaceSave::New(WorkspaceId::new(), Some(name)));
+                });
+        }
+        Some(ui::workspace_dialog::LeaveDecision::Update) => run_workspace_transition(editor, compositor, request, WorkspaceSave::Update),
+        Some(ui::workspace_dialog::LeaveDecision::Discard) | None => run_workspace_transition(editor, compositor, request, WorkspaceSave::Skip),
+    }
+}
+
+/// Ask for a workspace name, then run `on_name` with it on the UI thread.
+fn prompt_workspace_name(editor: &mut Editor, compositor: &mut Compositor, label: String,
+    on_name: impl FnOnce(&mut Editor, &mut Compositor, String) + Send + 'static) {
+    let pending = std::cell::RefCell::new(Some(on_name));
+    let mut prompt = Prompt::new(label.into(), None, ui::completers::none, move |cx, input, event| {
+        if event != PromptEvent::Validate { return; }
+        let name = input.trim().to_owned();
+        if name.is_empty() { cx.editor.set_error("Workspace name cannot be empty"); return; }
+        let Some(on_name) = pending.borrow_mut().take() else { return; };
+        cx.jobs.callback(async move {
+            Ok(Callback::EditorCompositor(Box::new(move |editor, compositor| on_name(editor, compositor, name))))
+        });
+    });
+    prompt.recalculate_completion(editor);
+    compositor.push(Box::new(prompt));
+}
+
 /// Clear local project context through the same guarded workspace transition.
 fn primer_project_clear(cx: &mut Context) {
     let Some(root) = cx.editor.active_project_root.clone() else {
@@ -3717,8 +3860,7 @@ fn primer_project_clear(cx: &mut Context) {
     };
     match typed::remote_project_context() {
         Ok(Some(_)) => {
-            cx.editor.active_project_root = None;
-            cx.editor.active_project_name = None;
+            cx.editor.clear_project_context();
             cx.editor.set_status("Project context cleared");
             return;
         }
@@ -3726,21 +3868,43 @@ fn primer_project_clear(cx: &mut Context) {
         Ok(None) => {}
     }
     let name = cx.editor.active_project_name.clone().unwrap_or_else(|| root.display().to_string());
-    cx.push_layer(Box::new(ui::workspace_dialog::WorkspaceDialog::leaving_only(name, move |editor, compositor, save, _| {
-        use crate::projects::{sessions::{ProjectIdentity, SessionStore}, workspace};
-        let result = (|| -> anyhow::Result<()> {
-            anyhow::ensure!(editor.active_project_root.as_ref() == Some(&root), "Active project changed; retry");
-            let identity = ProjectIdentity::Local { root: root.clone() };
-            workspace::transition_with_terminals(editor, compositor, Some((&identity, &root)), save, None, None, &SessionStore::default_path()?)?;
-            editor.active_project_root = None;
-            editor.active_project_name = None;
-            Ok(())
-        })();
-        match result {
-            Ok(()) => { editor.set_status("Project context cleared"); true }
-            Err(error) => { editor.set_error(format!("Project transition failed: {error:#}")); false }
-        }
-    })));
+    cx.jobs.callback(async move {
+        Ok(Callback::EditorCompositor(Box::new(move |editor, compositor| {
+            clear_project_workspace(editor, compositor, root, name);
+        })))
+    });
+}
+
+fn clear_project_workspace(editor: &mut Editor, compositor: &mut Compositor, root: PathBuf, name: String) {
+    use crate::projects::{sessions::SessionStore, workspace::WorkspaceSave};
+    let request = match (|| -> anyhow::Result<TransitionRequest> {
+        anyhow::ensure!(editor.active_project_root.as_deref() == Some(root.as_path()), "Active project changed; retry");
+        let outgoing = current_workspace_ref(editor)?.map(|reference| (reference.project, reference.workspace, root.clone()));
+        Ok(TransitionRequest {
+            store_path: SessionStore::default_path()?,
+            outgoing_root: Some(root.clone()),
+            outgoing,
+            incoming: None,
+            target: None,
+            outcome: TransitionOutcome::Clear,
+        })
+    })() {
+        Ok(request) => request,
+        Err(error) => { editor.set_error(format!("Could not read project sessions: {error}")); return; }
+    };
+    let changed = request.outgoing.as_ref().is_some_and(|(identity, workspace, root)| {
+        workspace_changed(editor, compositor, identity, workspace, root)
+    });
+    if !changed {
+        run_workspace_transition(editor, compositor, request, WorkspaceSave::Skip);
+        return;
+    }
+    let named = editor.active_workspace_name.is_some();
+    let project_name = editor.active_project_name.clone().unwrap_or_else(|| name.clone());
+    compositor.push(Box::new(ui::workspace_dialog::WorkspaceDialog::new(
+        "Clear Project", "Clear Project", Some((name, named)), None,
+        move |editor, compositor, decision| leave_workspace_transition(editor, compositor, request, decision, &project_name),
+    )));
 }
 
 /// Choose any remembered project to forget, regardless of active context.
@@ -3762,28 +3926,29 @@ fn primer_project_clear_saved(cx: &mut Context) {
     };
     let result = (|| -> anyhow::Result<_> {
         let identity = workspace_identity(&root)?;
+        let workspace = active_workspace_id(cx.editor).ok_or_else(|| anyhow!("Active workspace has no identity"))?;
         let path = SessionStore::default_path()?;
         let store = SessionStore::read(&path)?;
-        Ok((identity, path, store))
+        anyhow::ensure!(store.get_workspace(&identity, &workspace).is_some(), "No saved workspace for the active project");
+        Ok((identity, workspace, path))
     })();
-    let (identity, path, store) = match result {
+    let (identity, workspace, path) = match result {
         Ok(value) => value,
-        Err(error) => { cx.editor.set_error(error.to_string()); return; }
+        Err(error) => { ui::notification::notify(cx.jobs, ui::notification::Severity::Info, "Saved workspace", format!("{error}")); return; }
     };
-    if store.get(&identity).is_none() {
-        ui::notification::notify(cx.jobs, ui::notification::Severity::Info, "Saved workspace", "No saved workspace for the active project".to_owned());
-        return;
-    }
-    let name = cx.editor.active_project_name.clone().unwrap_or_else(|| root.display().to_string());
+    let name = cx.editor.active_workspace_name.clone()
+        .or_else(|| cx.editor.active_project_name.clone())
+        .unwrap_or_else(|| root.display().to_string());
     cx.push_layer(Box::new(ui::workspace_dialog::ClearSavedDialog::new(name, move |editor| {
         let result = (|| -> anyhow::Result<()> {
             anyhow::ensure!(editor.active_project_root.as_ref() == Some(&root) && workspace_identity(&root)? == identity, "Active project changed; retry");
+            anyhow::ensure!(active_workspace_id(editor).as_ref() == Some(&workspace), "Active workspace changed; retry");
             let mut store = SessionStore::read(&path)?;
-            store.clear(&identity);
+            store.remove(&identity, &workspace);
             store.save(&path)
         })();
         match result {
-            Ok(()) => editor.set_status("Saved workspace cleared; open buffers unchanged"),
+            Ok(()) => editor.set_status("Saved workspace deleted; open buffers unchanged"),
             Err(error) => editor.set_error(error.to_string()),
         }
     })));
@@ -3843,8 +4008,7 @@ fn primer_project_forget(cx: &mut Context) {
                     match result {
                         Ok(()) => {
                             if cx.editor.active_project_root.as_ref() == Some(&root) {
-                                cx.editor.active_project_root = None;
-                                cx.editor.active_project_name = None;
+                                cx.editor.clear_project_context();
                             }
                             cx.editor.set_status(format!("Forgot {name}; project files unchanged"));
                             ui::notification::notify(cx.jobs, ui::notification::Severity::Info,
@@ -3864,17 +4028,19 @@ fn primer_project_forget(cx: &mut Context) {
 }
 
 /// Pick a previously visited Git repository or manually added directory.
-/// Local project picker transition. Remote lifecycle remains unchanged for now.
+/// The project's default workspace restores automatically; without one, a clean
+/// workspace opens. The incoming workspace is never asked about.
 fn project_session_picker(editor: &mut helix_view::Editor, compositor: &mut crate::compositor::Compositor, project: crate::projects::Project) {
-    use crate::projects::{sessions::SessionStore, workspace};
+    use crate::projects::{sessions::{SessionStore, WorkspaceRef}, workspace::WorkspaceSave};
     if editor.active_project_root.as_ref() == Some(&project.root) { return; }
     let result = (|| -> anyhow::Result<_> {
         let path = SessionStore::default_path()?;
         let store = SessionStore::read(&path)?;
         let identity = workspace_identity(&project.root)?;
-        Ok((path, store.get(&identity).cloned(), identity))
+        let incoming = store.default_workspace(&identity).cloned();
+        Ok((path, incoming, identity))
     })();
-    let (path, incoming, target_owner) = match result {
+    let (path, incoming, target_identity) = match result {
         Ok(value) => value,
         Err(error) => { editor.set_error(format!("Could not read project sessions: {error}")); return; }
     };
@@ -3883,38 +4049,259 @@ fn project_session_picker(editor: &mut helix_view::Editor, compositor: &mut crat
         Ok(identity) => identity,
         Err(error) => { editor.set_error(error.to_string()); return; }
     };
-    let leaving = editor.active_project_name.clone().or_else(|| outgoing.as_ref().map(|root| root.display().to_string()));
-    let opening = project.name.clone();
-    let has_snapshot = incoming.is_some();
-    let skip = outgoing.is_none() && !has_snapshot && editor.write_count == 0
-        && editor.documents().all(|doc| doc.path().is_none() && !doc.is_modified() && !editor.terminal_documents.contains(&doc.id()));
-    let confirm = move |editor: &mut helix_view::Editor, compositor: &mut crate::compositor::Compositor, save: bool, restore: bool| {
-            if editor.active_project_root != outgoing {
-                editor.set_error("Active project changed; retry the transition");
-                return false;
-            }
-            if workspace_identity(&project.root).ok().as_ref() != Some(&target_owner)
-                || outgoing.as_deref().map(workspace_identity).transpose().ok().as_ref() != Some(&outgoing_identity) {
-                editor.set_error("Remote context changed; retry the transition");
-                return false;
-            }
-            let previous = outgoing_identity.as_ref().zip(outgoing.as_deref());
-            let target = if restore { incoming.as_ref().map(|snapshot| (snapshot, project.root.as_path())) } else { None };
-            match workspace::transition_with_terminals(editor, compositor, previous, save, target, Some(&target_owner), &path) {
-                Ok(()) => {
-                    editor.active_project_root = Some(project.root.clone());
-                    editor.active_project_name = Some(project.name.clone());
-                    editor.set_status(format!("Active project: {}", project.name));
-                }
-                Err(error) => editor.set_error(format!("Project transition failed: {error:#}")),
-            }
-            false
+    let outgoing_workspace = active_workspace_id(editor);
+    let request = TransitionRequest {
+        store_path: path,
+        outgoing_root: outgoing.clone(),
+        outgoing: match (outgoing_identity.as_ref(), outgoing_workspace.as_ref(), outgoing.as_deref()) {
+            (Some(identity), Some(workspace), Some(root)) => Some((identity.clone(), workspace.clone(), root.to_path_buf())),
+            _ => None,
+        },
+        incoming: incoming.clone().map(|snapshot| (snapshot, project.root.clone())),
+        target: incoming.as_ref().map(|snapshot| WorkspaceRef::new(target_identity.clone(), snapshot.workspace.clone())),
+        outcome: TransitionOutcome::ActivateProject { root: project.root.clone(), name: project.name.clone() },
     };
-    if skip {
-        confirm(editor, compositor, false, false);
-    } else {
-        compositor.push(Box::new(crate::ui::workspace_dialog::WorkspaceDialog::new(leaving, opening, has_snapshot, confirm)));
+    let changed = match request.outgoing.as_ref() {
+        Some((identity, workspace, root)) => workspace_changed(editor, compositor, identity, workspace, root),
+        None => false,
+    };
+    if !changed {
+        run_workspace_transition(editor, compositor, request, WorkspaceSave::Skip);
+        return;
     }
+    let leaving = editor.active_project_name.clone().or_else(|| outgoing.as_ref().map(|root| root.display().to_string()));
+    let named = editor.active_workspace_name.is_some();
+    let project_name = project.name.clone();
+    compositor.push(Box::new(crate::ui::workspace_dialog::WorkspaceDialog::new(
+        "Switch Project", "Switch Project", leaving.map(|name| (name, named)), Some(project.name.clone()),
+        move |editor, compositor, decision| leave_workspace_transition(editor, compositor, request, decision, &project_name),
+    )));
+}
+
+/// Entries of the project-scoped workspace picker.
+#[derive(Clone)]
+// The saved snapshot is cloned by the picker callback; moving the enum by value is rare.
+#[allow(clippy::large_enum_variant)]
+enum WorkspacePickerItem {
+    Saved(crate::projects::sessions::WorkspaceSnapshot),
+    New,
+    Clean,
+}
+
+/// Open, rename, manage the default of, or delete a saved workspace of the
+/// active project. Opening switches workspaces without switching projects.
+fn workspace_action(compositor: &mut Compositor, store_path: PathBuf,
+    identity: crate::projects::sessions::ProjectIdentity, snapshot: crate::projects::sessions::WorkspaceSnapshot) {
+    use crate::projects::sessions::{SessionStore, WorkspaceRef};
+    use crate::ui::workspace_dialog::WorkspaceAction;
+    let display = snapshot.name.clone().unwrap_or_else(|| "(unnamed)".into());
+    let is_default = snapshot.is_default;
+    let prompt_name = display.clone();
+    let delete_name = display.clone();
+    compositor.push(Box::new(crate::ui::workspace_dialog::WorkspaceActionDialog::new(display, is_default,
+        move |editor, compositor, action| {
+            match action {
+                WorkspaceAction::Open => {
+                    let result = (|| -> anyhow::Result<()> {
+                        let root = editor.active_project_root.clone().ok_or_else(|| anyhow!("No active project"))?;
+                        let store = SessionStore::read(&store_path)?;
+                        let snapshot = store.get_workspace(&identity, &snapshot.workspace).cloned()
+                            .ok_or_else(|| anyhow!("Workspace no longer exists"))?;
+                        let target = Some(WorkspaceRef::new(identity.clone(), snapshot.workspace.clone()));
+                        let request = TransitionRequest {
+                            store_path: store_path.clone(),
+                            outgoing_root: Some(root.clone()),
+                            outgoing: current_workspace_ref(editor)?.map(|reference| (reference.project, reference.workspace, root.clone())),
+                            incoming: Some((snapshot, root)),
+                            target,
+                            outcome: TransitionOutcome::SwitchWorkspace,
+                        };
+                        let changed = request.outgoing.as_ref().is_some_and(|(identity, workspace, root)| {
+                            workspace_changed(editor, compositor, identity, workspace, root)
+                        });
+                        if !changed {
+                            run_workspace_transition(editor, compositor, request, crate::projects::workspace::WorkspaceSave::Skip);
+                            return Ok(());
+                        }
+                        let named = editor.active_workspace_name.is_some();
+                        let leaving = editor.active_workspace_name.clone()
+                            .or_else(|| editor.active_project_name.clone())
+                            .unwrap_or_else(|| "(unnamed)".into());
+                        let project_name = editor.active_project_name.clone().unwrap_or_default();
+                        compositor.push(Box::new(crate::ui::workspace_dialog::WorkspaceDialog::new(
+                            "Switch Workspace", "Open Workspace", Some((leaving, named)), None,
+                            move |editor, compositor, decision| leave_workspace_transition(editor, compositor, request, decision, &project_name),
+                        )));
+                        Ok(())
+                    })();
+                    if let Err(error) = result { editor.set_error(format!("Could not open workspace: {error}")); }
+                }
+                WorkspaceAction::Rename => {
+                    let (store_path, identity, workspace) = (store_path.clone(), identity.clone(), snapshot.workspace.clone());
+                    prompt_workspace_name(editor, compositor, format!("Rename workspace {prompt_name}:"),
+                        move |editor, _compositor, name| {
+                            let result = (|| -> anyhow::Result<()> {
+                                let mut store = SessionStore::read(&store_path)?;
+                                store.rename(&identity, &workspace, name.clone())?;
+                                store.save(&store_path)
+                            })();
+                            match result {
+                                Ok(()) => editor.set_status(format!("Workspace renamed to {name}")),
+                                Err(error) => editor.set_error(error.to_string()),
+                            }
+                        });
+                }
+                WorkspaceAction::SetDefault | WorkspaceAction::UnsetDefault => {
+                    let workspace = if action == WorkspaceAction::SetDefault { Some(snapshot.workspace.clone()) } else { None };
+                    let result = (|| -> anyhow::Result<()> {
+                        let mut store = SessionStore::read(&store_path)?;
+                        store.set_default(&identity, workspace.as_ref())?;
+                        store.save(&store_path)
+                    })();
+                    match result {
+                        Ok(()) => editor.set_status(if workspace.is_some() { "Workspace is now the project default" } else { "Default workspace designation removed" }),
+                        Err(error) => editor.set_error(error.to_string()),
+                    }
+                }
+                WorkspaceAction::Delete => {
+                    let (store_path, identity, workspace) = (store_path.clone(), identity.clone(), snapshot.workspace.clone());
+                    compositor.push(Box::new(crate::ui::workspace_dialog::ClearSavedDialog::new(delete_name, move |editor| {
+                        let result = (|| -> anyhow::Result<()> {
+                            let mut store = SessionStore::read(&store_path)?;
+                            store.remove(&identity, &workspace);
+                            store.save(&store_path)
+                        })();
+                        match result {
+                            Ok(()) => editor.set_status("Workspace deleted; open buffers unchanged"),
+                            Err(error) => editor.set_error(error.to_string()),
+                        }
+                    })));
+                }
+            }
+        })));
+}
+
+/// Open a clean workspace for the active project, even when a default exists.
+fn open_clean_workspace(editor: &mut Editor, compositor: &mut Compositor) {
+    use crate::projects::{sessions::SessionStore, workspace::WorkspaceSave};
+    let request = match (|| -> anyhow::Result<TransitionRequest> {
+        let root = editor.active_project_root.clone().ok_or_else(|| anyhow!("No active project"))?;
+        Ok(TransitionRequest {
+            store_path: SessionStore::default_path()?,
+            outgoing_root: Some(root.clone()),
+            outgoing: current_workspace_ref(editor)?.map(|reference| (reference.project, reference.workspace, root.clone())),
+            incoming: None,
+            target: None,
+            outcome: TransitionOutcome::SwitchWorkspace,
+        })
+    })() {
+        Ok(request) => request,
+        Err(error) => { editor.set_error(format!("Could not read project sessions: {error}")); return; }
+    };
+    let changed = request.outgoing.as_ref().is_some_and(|(identity, workspace, root)| {
+        workspace_changed(editor, compositor, identity, workspace, root)
+    });
+    if !changed {
+        run_workspace_transition(editor, compositor, request, WorkspaceSave::Skip);
+        return;
+    }
+    let named = editor.active_workspace_name.is_some();
+    let leaving = editor.active_workspace_name.clone()
+        .or_else(|| editor.active_project_name.clone())
+        .unwrap_or_else(|| "(unnamed)".into());
+    let project_name = editor.active_project_name.clone().unwrap_or_default();
+    compositor.push(Box::new(crate::ui::workspace_dialog::WorkspaceDialog::new(
+        "Clean Workspace", "Open Clean Workspace", Some((leaving, named)), None,
+        move |editor, compositor, decision| leave_workspace_transition(editor, compositor, request, decision, &project_name),
+    )));
+}
+
+/// Save the current layout as a new named workspace of the active project.
+fn save_workspace_as(editor: &mut Editor, compositor: &mut Compositor) {
+    prompt_workspace_name(editor, compositor, "Name new workspace:".into(), move |editor, compositor, name| {
+        use crate::projects::{sessions::SessionStore, workspace};
+        let result = (|| -> anyhow::Result<()> {
+            anyhow::ensure!(editor.write_count == 0, "Wait for pending document writes");
+            let root = editor.active_project_root.clone().ok_or_else(|| anyhow!("No active project"))?;
+            let identity = workspace_identity(&root)?;
+            let workspace = active_workspace_id(editor).ok_or_else(|| anyhow!("Active workspace has no identity"))?;
+            let store_path = SessionStore::default_path()?;
+            let mut store = SessionStore::read(&store_path)?;
+            let mut snapshot = workspace::capture_live(editor, compositor, &identity, &workspace, &root)?;
+            snapshot.name = Some(name.clone());
+            store.insert(snapshot);
+            store.save(&store_path)
+        })();
+        match result {
+            Ok(()) => editor.set_status(format!("Saved workspace {name}")),
+            Err(error) => editor.set_error(error.to_string()),
+        }
+    });
+}
+
+/// Workspace picker scoped to the active project.
+fn primer_workspace_picker(cx: &mut Context) {
+    use crate::projects::sessions::{SessionStore, WorkspaceSnapshot};
+    let Some(root) = cx.editor.active_project_root.clone() else {
+        ui::notification::notify(cx.jobs, ui::notification::Severity::Info, "Workspaces", "No active project".to_owned());
+        return;
+    };
+    let result = (|| -> anyhow::Result<_> {
+        let path = SessionStore::default_path()?;
+        let store = SessionStore::read(&path)?;
+        let identity = workspace_identity(&root)?;
+        let mut workspaces: Vec<WorkspaceSnapshot> = store.workspaces(&identity).into_iter().cloned().collect();
+        workspaces.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok((path, identity, workspaces))
+    })();
+    let (path, identity, workspaces) = match result {
+        Ok(value) => value,
+        Err(error) => { cx.editor.set_error(format!("Could not read project sessions: {error}")); return; }
+    };
+    let project_name = cx.editor.active_project_name.clone().unwrap_or_else(|| root.display().to_string());
+    let mut items: Vec<WorkspacePickerItem> = workspaces.into_iter().map(WorkspacePickerItem::Saved).collect();
+    items.push(WorkspacePickerItem::New);
+    items.push(WorkspacePickerItem::Clean);
+    let columns = [
+        PickerColumn::new("Workspace", |item: &WorkspacePickerItem, _: &()| match item {
+            WorkspacePickerItem::Saved(snapshot) => snapshot.name.clone().unwrap_or_else(|| "(unnamed)".to_owned()),
+            WorkspacePickerItem::New => "New workspace from current layout\u{2026}".to_owned(),
+            WorkspacePickerItem::Clean => "Open a clean workspace".to_owned(),
+        }.into()),
+        PickerColumn::new("Default", |item: &WorkspacePickerItem, _: &()| match item {
+            WorkspacePickerItem::Saved(snapshot) if snapshot.is_default => "default",
+            _ => "",
+        }.into()),
+    ];
+    let title = format!("Workspaces \u{b7} {project_name}");
+    let picker = Picker::new(columns, 0, items, (), move |cx, item: &WorkspacePickerItem, _| {
+        let (path, identity) = (path.clone(), identity.clone());
+        match item {
+            WorkspacePickerItem::Saved(snapshot) => {
+                let snapshot = snapshot.clone();
+                cx.jobs.callback(async move {
+                    Ok(Callback::EditorCompositor(Box::new(move |_editor, compositor| {
+                        workspace_action(compositor, path, identity, snapshot);
+                    })))
+                });
+            }
+            WorkspacePickerItem::New => {
+                cx.jobs.callback(async move {
+                    Ok(Callback::EditorCompositor(Box::new(move |editor, compositor| {
+                        save_workspace_as(editor, compositor);
+                    })))
+                });
+            }
+            WorkspacePickerItem::Clean => {
+                cx.jobs.callback(async move {
+                    Ok(Callback::EditorCompositor(Box::new(move |editor, compositor| {
+                        open_clean_workspace(editor, compositor);
+                    })))
+                });
+            }
+        }
+    }).with_title(title);
+    cx.push_layer(Box::new(overlaid(picker)));
 }
 
 fn primer_project_picker(cx: &mut Context) {

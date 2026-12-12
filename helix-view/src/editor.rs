@@ -1371,6 +1371,10 @@ pub struct Editor {
     pub active_project_root: Option<PathBuf>,
     /// Display name from the selected project's explicit marker.
     pub active_project_name: Option<String>,
+    /// Stable identity of the active workspace within the active project.
+    pub active_workspace: Option<String>,
+    /// Display name of the active workspace, when it has been named.
+    pub active_workspace_name: Option<String>,
     pub dir_stack: VecDeque<PathBuf>,
 
     pub exit_code: i32,
@@ -1450,6 +1454,16 @@ impl Action {
     }
 }
 
+/// Snapshot of the active project and workspace context, so it can be suspended
+/// and restored across SSH sessions without losing workspace identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectContext {
+    pub root: Option<PathBuf>,
+    pub name: Option<String>,
+    pub workspace: Option<String>,
+    pub workspace_name: Option<String>,
+}
+
 /// Error thrown on failed document closed
 pub enum CloseError {
     /// Document doesn't exist
@@ -1461,6 +1475,29 @@ pub enum CloseError {
 }
 
 impl Editor {
+    /// Capture the current project and workspace context as a single value.
+    pub fn project_context(&self) -> ProjectContext {
+        ProjectContext {
+            root: self.active_project_root.clone(),
+            name: self.active_project_name.clone(),
+            workspace: self.active_workspace.clone(),
+            workspace_name: self.active_workspace_name.clone(),
+        }
+    }
+
+    /// Restore a previously captured project and workspace context.
+    pub fn set_project_context(&mut self, context: ProjectContext) {
+        self.active_project_root = context.root;
+        self.active_project_name = context.name;
+        self.active_workspace = context.workspace;
+        self.active_workspace_name = context.workspace_name;
+    }
+
+    /// Clear the active project and workspace context entirely.
+    pub fn clear_project_context(&mut self) {
+        self.set_project_context(ProjectContext::default());
+    }
+
     pub fn new(
         mut area: Rect,
         theme_loader: Arc<theme::Loader>,
@@ -1513,6 +1550,8 @@ impl Editor {
             last_cwd: None,
             active_project_root: None,
             active_project_name: None,
+            active_workspace: None,
+            active_workspace_name: None,
             config,
             auto_pairs,
             exit_code: 0,
