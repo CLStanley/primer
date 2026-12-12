@@ -43,6 +43,17 @@ impl std::fmt::Display for WorkspaceId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
 }
 
+/// Deterministic identity for a migrated version 1 snapshot, so repeated reads
+/// of an unmigrated store keep the same workspace identity without persisting.
+fn legacy_workspace_id(snapshot: &LegacySnapshot) -> WorkspaceId {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // Hash the serialized form; LegacySnapshot does not derive Hash.
+    let bytes = serde_json::to_vec(snapshot).unwrap_or_default();
+    bytes.hash(&mut hasher);
+    WorkspaceId(format!("legacy-{:016x}", hasher.finish()))
+}
+
 /// A workspace within a project, used to scope live terminal ownership.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRef {
@@ -131,7 +142,7 @@ struct LegacyStore {
     sessions: Vec<LegacySnapshot>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct LegacySnapshot {
     project: ProjectIdentity,
     documents: Vec<DocumentSnapshot>,
@@ -170,8 +181,10 @@ impl SessionStore {
                 let legacy: LegacyStore = serde_json::from_slice(&bytes).context("Invalid project session store")?;
                 anyhow::ensure!(legacy.version == 1);
                 // Migrated workspaces keep their data and become the project default.
+                // The identity is derived from the legacy content so repeated reads of
+                // an unmigrated store return the same workspace identity.
                 Ok(Self { version: VERSION, sessions: legacy.sessions.into_iter().map(|snapshot| WorkspaceSnapshot {
-                    workspace: WorkspaceId::new(),
+                    workspace: legacy_workspace_id(&snapshot),
                     name: None,
                     is_default: true,
                     project: snapshot.project,
@@ -682,5 +695,31 @@ mod tests {
         store.save(&path).unwrap();
         let restored = SessionStore::read(&path).unwrap();
         assert_eq!(restored.workspaces(&project).first(), Some(&migrated));
+    }
+
+    #[test]
+    fn legacy_migration_is_stable_across_repeated_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let project = ProjectIdentity::Local { root: PathBuf::from("/code") };
+        let legacy = serde_json::json!({
+            "version": 1,
+            "sessions": [{
+                "project": { "kind": "local", "root": "/code" },
+                "documents": [{ "path": "/code/main.rs", "cursor": 0, "scroll": 0, "ranges": [], "primary": 0, "horizontal_offset": 0, "vertical_offset": 0 }],
+                "active_document": null,
+                "buffer_order": [],
+                "terminals": [],
+                "layout": null,
+            }],
+        });
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        // Reading an unmigrated store repeatedly must return the same identity.
+        let first = SessionStore::read(&path).unwrap();
+        let second = SessionStore::read(&path).unwrap();
+        let first_id = first.workspaces(&project).first().unwrap().workspace.clone();
+        let second_id = second.workspaces(&project).first().unwrap().workspace.clone();
+        assert_eq!(first_id, second_id, "migrated identity must be stable across reads");
+        assert_eq!(first_id.as_str(), second_id.as_str());
     }
 }

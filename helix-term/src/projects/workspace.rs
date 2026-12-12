@@ -160,9 +160,13 @@ pub fn transition_with_terminals(
     }
     if !matches!(save, WorkspaceSave::Skip) {
         let (identity, workspace, mounted_root) = outgoing.ok_or_else(|| anyhow!("No outgoing workspace to save"))?;
-        let workspace = match &save { WorkspaceSave::New(workspace, _) => workspace, _ => workspace };
+        // Capture against the original workspace: live terminals still belong to it.
+        // Only the persisted snapshot takes the new identity for Save As New.
         let snapshot = capture_live(editor, compositor, identity, workspace, mounted_root)?;
-        persist(identity, workspace, &save, snapshot, store_path)?;
+        let target = match &save { WorkspaceSave::New(workspace, _) => workspace, _ => workspace };
+        let mut snapshot = snapshot;
+        snapshot.workspace = target.clone();
+        persist(identity, target, &save, snapshot, store_path)?;
     }
     for id in terminals {
         let name = editor.terminal_names.get(&id).cloned().unwrap_or_else(|| "terminal".into());

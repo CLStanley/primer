@@ -26,13 +26,16 @@ pub struct WorkspaceDialog {
     leaving: Option<(String, bool)>,
     opening: Option<String>,
     focus: usize,
+    /// Selected save decision, kept separate from keyboard focus so moving to the
+    /// confirm button does not lose the choice. `None` means no decision yet.
+    selected: Option<LeaveDecision>,
     confirm: Option<Confirm>,
 }
 
 impl WorkspaceDialog {
     pub fn new(title: &'static str, action: &'static str, leaving: Option<(String, bool)>, opening: Option<String>,
         confirm: impl FnOnce(&mut helix_view::Editor, &mut crate::compositor::Compositor, Option<LeaveDecision>) + 'static) -> Self {
-        Self { title, action, leaving, opening, focus: 0, confirm: Some(Box::new(confirm)) }
+        Self { title, action, leaving, opening, focus: 0, selected: None, confirm: Some(Box::new(confirm)) }
     }
 
     fn decisions(&self) -> &'static [LeaveDecision] {
@@ -69,10 +72,14 @@ impl Component for WorkspaceDialog {
         let leaving = self.leaving.as_ref().map_or(0, |(_, named)| usize::from(*named) + 2);
         match key.code {
             KeyCode::Esc => return EventResult::Consumed(Some(Box::new(|compositor, _| { compositor.remove(ID); }))),
-            // Confirm from any row except Cancel; a leave option's selection carries over.
-            KeyCode::Enter if self.focus != self.action_focus() + 1 => {
+            // Enter on Cancel cancels explicitly instead of doing nothing.
+            KeyCode::Enter if self.focus == self.action_focus() + 1 => {
+                return EventResult::Consumed(Some(Box::new(|compositor, _| { compositor.remove(ID); })));
+            }
+            // Confirm from the action row or a leave option; the selected decision carries over.
+            KeyCode::Enter => {
                 let confirm = self.confirm.take();
-                let decision = (self.focus < leaving).then(|| self.decisions()[self.focus]);
+                let decision = if self.focus < leaving { Some(self.decisions()[self.focus]) } else { self.selected };
                 return EventResult::Consumed(Some(Box::new(move |compositor, cx| {
                     compositor.remove(ID);
                     if let Some(confirm) = confirm { confirm(cx.editor, compositor, decision); }
@@ -84,6 +91,8 @@ impl Component for WorkspaceDialog {
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if self.focus < leaving => {
                 let step = if matches!(key.code, KeyCode::Left) || key.modifiers.contains(KeyModifiers::SHIFT) { leaving - 1 } else { 1 };
                 self.focus = (self.focus + step) % leaving;
+                // Navigating the leaving options records the selected decision.
+                self.selected = Some(self.decisions()[self.focus]);
             }
             _ => {}
         }
@@ -119,9 +128,11 @@ impl Component for WorkspaceDialog {
             line(&format!("Leaving: {name}"), "ui.text.focus");
             line(if *named { "What should happen to this workspace?" } else { "This workspace is not named yet." }, normal);
             for index in 0..self.decisions().len() {
-                let chosen = self.focus == index;
+                let decision = self.decisions()[index];
+                let chosen = self.selected == Some(decision);
+                let focused = self.focus == index;
                 line(&format!("{} {}", if chosen { "(*)"} else { "( )"}, self.option_label(index)),
-                    if chosen { selected } else { normal });
+                    if focused || chosen { selected } else { normal });
             }
             line(&rule, "ui.window");
         }

@@ -78,6 +78,12 @@ impl TerminalView {
         self.workspace_owner.as_ref()
     }
 
+    /// Reassign ownership, e.g. to adopt a parked session into a new workspace
+    /// instead of leaving it attached to an abandoned identity.
+    pub fn set_workspace_owner(&mut self, owner: Option<crate::projects::sessions::WorkspaceRef>) {
+        self.workspace_owner = owner;
+    }
+
     pub fn session_identity(&self) -> &str { &self.session_identity }
 
     pub fn with_session_identity(mut self, identity: String) -> Self {
@@ -576,6 +582,7 @@ impl Component for TerminalView {
                                                 | "buffer_picker"
                                                 | "primer_buffer_new"
                                                 | "primer_project_picker"
+                                                | "primer_workspace_picker"
                                                 | "primer_agenda"
                                                 | "primer_terminal"
                                                 | "primer_terminal_hsplit"

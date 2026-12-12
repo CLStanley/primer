@@ -208,6 +208,16 @@ impl Compositor {
         }).collect()
     }
 
+    /// Reassign every parked terminal's ownership to `owner`, so sessions left
+    /// behind by an abandoned workspace stay accessible instead of orphaned.
+    pub fn adopt_parked_terminals(&mut self, owner: &crate::projects::sessions::WorkspaceRef) {
+        for (_, layer) in self.parked_terminals.iter_mut() {
+            if let Some(terminal) = layer.as_any_mut().downcast_mut::<crate::ui::terminal::TerminalView>() {
+                terminal.set_workspace_owner(Some(owner.clone()));
+            }
+        }
+    }
+
     pub fn restore_parked_terminals(&mut self, editor: &mut Editor, owner: Option<&crate::projects::sessions::WorkspaceRef>) -> Vec<helix_view::DocumentId> {
         let mut restored = Vec::new();
         for old_id in self.parked_terminal_ids(owner) {

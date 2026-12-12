@@ -3782,15 +3782,26 @@ fn apply_transition_outcome(editor: &mut Editor, compositor: &mut Compositor, re
         TransitionOutcome::Clear => editor.clear_project_context(),
     }
     if !matches!(request.outcome, TransitionOutcome::Clear) {
-        match request.incoming.as_ref().map(|(snapshot, _)| snapshot) {
+        let workspace = match request.incoming.as_ref().map(|(snapshot, _)| snapshot) {
             Some(snapshot) => {
                 editor.active_workspace = Some(snapshot.workspace.to_string());
                 editor.active_workspace_name = snapshot.name.clone();
+                snapshot.workspace.clone()
             }
             // A clean workspace gets a fresh unnamed identity.
             None => {
-                editor.active_workspace = Some(WorkspaceId::new().to_string());
+                let workspace = WorkspaceId::new();
+                editor.active_workspace = Some(workspace.to_string());
                 editor.active_workspace_name = None;
+                workspace
+            }
+        };
+        // Adopt any parked terminals left behind by the outgoing workspace so they
+        // stay accessible under the new identity instead of being orphaned.
+        if let Some(root) = editor.active_project_root.as_deref() {
+            if let Ok(identity) = workspace_identity(root) {
+                let reference = crate::projects::sessions::WorkspaceRef::new(identity, workspace);
+                compositor.adopt_parked_terminals(&reference);
             }
         }
     }
@@ -3805,8 +3816,14 @@ fn run_workspace_transition(editor: &mut Editor, compositor: &mut Compositor, re
     use crate::projects::workspace;
     let result = (|| -> anyhow::Result<()> {
         anyhow::ensure!(editor.active_project_root == request.outgoing_root, "Active project changed; retry the transition");
-        if let (Some(root), Some((identity, _, _))) = (request.outgoing_root.as_deref(), request.outgoing.as_ref()) {
+        if let (Some(root), Some((identity, workspace, _))) = (request.outgoing_root.as_deref(), request.outgoing.as_ref()) {
             anyhow::ensure!(workspace_identity(root)? == *identity, "Project context changed; retry the transition");
+            // The captured outgoing workspace must still be the active one.
+            anyhow::ensure!(active_workspace_id(editor).as_ref() == Some(workspace), "Active workspace changed; retry the transition");
+        }
+        // A remote incoming workspace is only valid while its remote context still matches.
+        if let Some((snapshot, root)) = request.incoming.as_ref() {
+            anyhow::ensure!(workspace_identity(root)? == snapshot.project, "Incoming project context changed; retry the transition");
         }
         let outgoing = request.outgoing.as_ref().map(|(identity, workspace, root)| (identity, workspace, root.as_path()));
         let incoming = request.incoming.as_ref().map(|(snapshot, root)| (snapshot, root.as_path()));
@@ -3948,7 +3965,12 @@ fn primer_project_clear_saved(cx: &mut Context) {
             store.save(&path)
         })();
         match result {
-            Ok(()) => editor.set_status("Saved workspace deleted; open buffers unchanged"),
+            Ok(()) => {
+                // The saved workspace is gone; keep the live identity for terminal
+                // ownership but clear the stale display name.
+                editor.active_workspace_name = None;
+                editor.set_status("Saved workspace deleted; open buffers unchanged")
+            },
             Err(error) => editor.set_error(error.to_string()),
         }
     })));
@@ -4146,7 +4168,13 @@ fn workspace_action(compositor: &mut Compositor, store_path: PathBuf,
                                 store.save(&store_path)
                             })();
                             match result {
-                                Ok(()) => editor.set_status(format!("Workspace renamed to {name}")),
+                                Ok(()) => {
+                                    // Keep the active workspace's display name in sync.
+                                    if active_workspace_id(editor).as_ref() == Some(&workspace) {
+                                        editor.active_workspace_name = Some(name.clone());
+                                    }
+                                    editor.set_status(format!("Workspace renamed to {name}"))
+                                },
                                 Err(error) => editor.set_error(error.to_string()),
                             }
                         });
@@ -4172,7 +4200,15 @@ fn workspace_action(compositor: &mut Compositor, store_path: PathBuf,
                             store.save(&store_path)
                         })();
                         match result {
-                            Ok(()) => editor.set_status("Workspace deleted; open buffers unchanged"),
+                            Ok(()) => {
+                                // The deleted workspace is no longer saved. Keep its identity so
+                                // live buffers and terminal ownership stay valid, but drop the
+                                // stale display name so the editor does not present it as saved.
+                                if active_workspace_id(editor).as_ref() == Some(&workspace) {
+                                    editor.active_workspace_name = None;
+                                }
+                                editor.set_status("Workspace deleted; open buffers unchanged")
+                            },
                             Err(error) => editor.set_error(error.to_string()),
                         }
                     })));
@@ -4219,7 +4255,7 @@ fn open_clean_workspace(editor: &mut Editor, compositor: &mut Compositor) {
 /// Save the current layout as a new named workspace of the active project.
 fn save_workspace_as(editor: &mut Editor, compositor: &mut Compositor) {
     prompt_workspace_name(editor, compositor, "Name new workspace:".into(), move |editor, compositor, name| {
-        use crate::projects::{sessions::SessionStore, workspace};
+        use crate::projects::{sessions::{SessionStore, WorkspaceId}, workspace};
         let result = (|| -> anyhow::Result<()> {
             anyhow::ensure!(editor.write_count == 0, "Wait for pending document writes");
             let root = editor.active_project_root.clone().ok_or_else(|| anyhow!("No active project"))?;
@@ -4227,7 +4263,10 @@ fn save_workspace_as(editor: &mut Editor, compositor: &mut Compositor) {
             let workspace = active_workspace_id(editor).ok_or_else(|| anyhow!("Active workspace has no identity"))?;
             let store_path = SessionStore::default_path()?;
             let mut store = SessionStore::read(&store_path)?;
+            // Capture against the active workspace so live terminal ownership matches,
+            // then persist under a fresh identity so the existing saved workspace is kept.
             let mut snapshot = workspace::capture_live(editor, compositor, &identity, &workspace, &root)?;
+            snapshot.workspace = WorkspaceId::new();
             snapshot.name = Some(name.clone());
             store.insert(snapshot);
             store.save(&store_path)
