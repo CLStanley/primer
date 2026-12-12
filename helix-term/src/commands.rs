@@ -3865,20 +3865,24 @@ fn primer_project_forget(cx: &mut Context) {
 
 /// Pick a previously visited Git repository or manually added directory.
 /// Local project picker transition. Remote lifecycle remains unchanged for now.
-fn local_project_session_picker(editor: &mut helix_view::Editor, compositor: &mut crate::compositor::Compositor, project: crate::projects::Project) {
-    use crate::projects::{sessions::{ProjectIdentity, SessionStore}, workspace};
+fn project_session_picker(editor: &mut helix_view::Editor, compositor: &mut crate::compositor::Compositor, project: crate::projects::Project) {
+    use crate::projects::{sessions::SessionStore, workspace};
     if editor.active_project_root.as_ref() == Some(&project.root) { return; }
     let result = (|| -> anyhow::Result<_> {
         let path = SessionStore::default_path()?;
         let store = SessionStore::read(&path)?;
-        let identity = ProjectIdentity::Local { root: project.root.clone() };
-        Ok((path, store.get(&identity).cloned()))
+        let identity = workspace_identity(&project.root)?;
+        Ok((path, store.get(&identity).cloned(), identity))
     })();
-    let (path, incoming) = match result {
+    let (path, incoming, target_owner) = match result {
         Ok(value) => value,
         Err(error) => { editor.set_error(format!("Could not read project sessions: {error}")); return; }
     };
     let outgoing = editor.active_project_root.clone();
+    let outgoing_identity = match outgoing.as_deref().map(workspace_identity).transpose() {
+        Ok(identity) => identity,
+        Err(error) => { editor.set_error(error.to_string()); return; }
+    };
     let leaving = editor.active_project_name.clone().or_else(|| outgoing.as_ref().map(|root| root.display().to_string()));
     let opening = project.name.clone();
     let has_snapshot = incoming.is_some();
@@ -3889,10 +3893,13 @@ fn local_project_session_picker(editor: &mut helix_view::Editor, compositor: &mu
                 editor.set_error("Active project changed; retry the transition");
                 return false;
             }
-            let identity = outgoing.as_ref().map(|root| ProjectIdentity::Local { root: root.clone() });
-            let previous = identity.as_ref().zip(outgoing.as_deref());
+            if workspace_identity(&project.root).ok().as_ref() != Some(&target_owner)
+                || outgoing.as_deref().map(workspace_identity).transpose().ok().as_ref() != Some(&outgoing_identity) {
+                editor.set_error("Remote context changed; retry the transition");
+                return false;
+            }
+            let previous = outgoing_identity.as_ref().zip(outgoing.as_deref());
             let target = if restore { incoming.as_ref().map(|snapshot| (snapshot, project.root.as_path())) } else { None };
-            let target_owner = ProjectIdentity::Local { root: project.root.clone() };
             match workspace::transition_with_terminals(editor, compositor, previous, save, target, Some(&target_owner), &path) {
                 Ok(()) => {
                     editor.active_project_root = Some(project.root.clone());
@@ -3986,19 +3993,12 @@ fn open_project_picker(compositor: &mut crate::compositor::Compositor, cx: &mut 
             cx.editor.set_error(format!("Could not update recent projects: {error}"));
             return;
         }
-        if !connected {
-            let project = project.clone();
-            cx.jobs.callback(async move {
-                Ok(Callback::EditorCompositor(Box::new(move |editor, compositor| {
-                    local_project_session_picker(editor, compositor, project);
-                })))
-            });
-            return;
-        }
-        // Remote project context remains unchanged until SSH lifecycle integration.
-        cx.editor.active_project_root = Some(project.root.clone());
-        cx.editor.active_project_name = Some(project.name.clone());
-        cx.editor.set_status(format!("Active project: {} · Space f f to browse files", project.name));
+        let project = project.clone();
+        cx.jobs.callback(async move {
+            Ok(Callback::EditorCompositor(Box::new(move |editor, compositor| {
+                project_session_picker(editor, compositor, project);
+            })))
+        });
     });
     let picker = picker.with_title(if connected { "Remote Projects" } else { "Local Projects" });
     #[cfg(target_os = "linux")]
