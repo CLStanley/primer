@@ -3680,7 +3680,7 @@ fn primer_project_register_picker(directory: PathBuf, change_remote: bool) -> an
                     Ok(None) => {
                         cx.jobs.callback(async move {
                             Ok(Callback::EditorCompositor(Box::new(move |editor, compositor| {
-                                local_project_session_picker(editor, compositor, project);
+                                project_session_picker(editor, compositor, project);
                             })))
                         });
                         return;
