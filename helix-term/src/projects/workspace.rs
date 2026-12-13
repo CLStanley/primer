@@ -158,6 +158,16 @@ pub fn transition_with_terminals(
     if let Some((snapshot, mounted_root)) = incoming {
         sessions::validate(snapshot, mounted_root)?;
     }
+    // A never-saved outgoing workspace cannot be returned to after leaving it.
+    // Discarding it must end its terminals, and saving it for the first time
+    // must associate them with the identity it was saved under. A saved
+    // workspace keeps its terminal ownership in every case.
+    let outgoing_unsaved = !terminals.is_empty() && match (&save, outgoing) {
+        (WorkspaceSave::Skip | WorkspaceSave::New(_, _), Some((identity, workspace, _))) => {
+            sessions::SessionStore::read(store_path)?.get_workspace(identity, workspace).is_none()
+        },
+        _ => false,
+    };
     if !matches!(save, WorkspaceSave::Skip) {
         let (identity, workspace, mounted_root) = outgoing.ok_or_else(|| anyhow!("No outgoing workspace to save"))?;
         // Capture against the original workspace: live terminals still belong to it.
@@ -236,6 +246,30 @@ pub fn transition_with_terminals(
         let restored = compositor.restore_parked_terminals(editor, target_owner);
         if let Some(&id) = restored.first() {
             editor.switch(id, helix_view::editor::Action::Replace);
+        }
+    }
+    // Terminal lifecycle for a never-saved outgoing workspace, applied only
+    // after the rest of the transition succeeded.
+    if outgoing_unsaved {
+        match &save {
+            WorkspaceSave::Skip => {
+                if let Some((identity, workspace, _)) = outgoing {
+                    // Discarding ended the workspace, so parked sessions under
+                    // its lost identity would be inaccessible. End them.
+                    compositor.discard_parked_terminals(&WorkspaceRef::new(identity.clone(), workspace.clone()));
+                }
+            },
+            WorkspaceSave::New(new_workspace, _) => {
+                if let Some((identity, workspace, _)) = outgoing {
+                    // First-time save: associate the terminals with the identity
+                    // the workspace was just saved under.
+                    compositor.reassign_parked_terminals(
+                        &WorkspaceRef::new(identity.clone(), workspace.clone()),
+                        &WorkspaceRef::new(identity.clone(), new_workspace.clone()),
+                    );
+                }
+            },
+            WorkspaceSave::Update => {}
         }
     }
     Ok(())

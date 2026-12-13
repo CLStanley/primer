@@ -43,17 +43,6 @@ impl std::fmt::Display for WorkspaceId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
 }
 
-/// Deterministic identity for a migrated version 1 snapshot, so repeated reads
-/// of an unmigrated store keep the same workspace identity without persisting.
-fn legacy_workspace_id(snapshot: &LegacySnapshot) -> WorkspaceId {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    // Hash the serialized form; LegacySnapshot does not derive Hash.
-    let bytes = serde_json::to_vec(snapshot).unwrap_or_default();
-    bytes.hash(&mut hasher);
-    WorkspaceId(format!("legacy-{:016x}", hasher.finish()))
-}
-
 /// A workspace within a project, used to scope live terminal ownership.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRef {
@@ -181,10 +170,10 @@ impl SessionStore {
                 let legacy: LegacyStore = serde_json::from_slice(&bytes).context("Invalid project session store")?;
                 anyhow::ensure!(legacy.version == 1);
                 // Migrated workspaces keep their data and become the project default.
-                // The identity is derived from the legacy content so repeated reads of
-                // an unmigrated store return the same workspace identity.
-                Ok(Self { version: VERSION, sessions: legacy.sessions.into_iter().map(|snapshot| WorkspaceSnapshot {
-                    workspace: legacy_workspace_id(&snapshot),
+                // Each receives a fresh identity; the migration is then written back
+                // atomically so the identity is stable across later reads.
+                let store = Self { version: VERSION, sessions: legacy.sessions.into_iter().map(|snapshot| WorkspaceSnapshot {
+                    workspace: WorkspaceId::new(),
                     name: None,
                     is_default: true,
                     project: snapshot.project,
@@ -193,7 +182,13 @@ impl SessionStore {
                     buffer_order: snapshot.buffer_order,
                     terminals: snapshot.terminals,
                     layout: snapshot.layout,
-                }).collect() })
+                }).collect() };
+                // A failed write leaves the original store intact and is not fatal:
+                // the migrated data is still returned, and a later read retries.
+                if let Err(error) = store.save(path) {
+                    log::warn!("Could not persist project session migration: {error:#}");
+                }
+                Ok(store)
             }
             version => anyhow::bail!("Unsupported project session version: {version}"),
         }
@@ -695,6 +690,63 @@ mod tests {
         store.save(&path).unwrap();
         let restored = SessionStore::read(&path).unwrap();
         assert_eq!(restored.workspaces(&project).first(), Some(&migrated));
+    }
+
+    #[test]
+    fn migration_is_persisted_atomically() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        write_legacy_store(&path);
+        // Reading migrates and writes the version 2 store back to disk.
+        let store = SessionStore::read(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let header: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(header["version"], 2, "the migrated store must be persisted");
+        assert_eq!(header["sessions"].as_array().unwrap().len(), 1);
+        // A second read sees the persisted version 2 data, unchanged.
+        let restored = SessionStore::read(&path).unwrap();
+        assert_eq!(restored.sessions, store.sessions);
+    }
+
+    #[test]
+    fn migration_survives_a_failed_store_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        write_legacy_store(&path);
+        let project = ProjectIdentity::Local { root: PathBuf::from("/code") };
+        // Make the directory read-only so the migrated store cannot be written.
+        let original = fs::metadata(directory.path()).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(directory.path(), readonly).unwrap();
+        // The read must still succeed and return the migrated data even though
+        // persisting the migration fails.
+        let store = SessionStore::read(&path).unwrap();
+        let workspaces = store.workspaces(&project);
+        let migrated = workspaces.first().expect("migrated workspace");
+        assert_eq!(migrated.documents[0].path, PathBuf::from("/code/main.rs"));
+        // Restore the original permissions so cleanup can remove the directory.
+        fs::set_permissions(directory.path(), original).unwrap();
+        // Either the write was impossible (original version 1 file intact) or the
+        // environment ignored the read-only bit (file migrated); both preserve data.
+        let header: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(header["version"] == 1 || header["version"] == 2);
+        assert!(!migrated.documents.is_empty());
+    }
+
+    fn write_legacy_store(path: &Path) {
+        let legacy = serde_json::json!({
+            "version": 1,
+            "sessions": [{
+                "project": { "kind": "local", "root": "/code" },
+                "documents": [{ "path": "/code/main.rs", "cursor": 0, "scroll": 0, "ranges": [], "primary": 0, "horizontal_offset": 0, "vertical_offset": 0 }],
+                "active_document": null,
+                "buffer_order": [],
+                "terminals": [],
+                "layout": null,
+            }],
+        });
+        fs::write(path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     }
 
     #[test]

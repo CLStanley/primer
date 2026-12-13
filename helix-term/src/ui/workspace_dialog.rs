@@ -24,6 +24,9 @@ pub struct WorkspaceDialog {
     title: &'static str,
     action: &'static str,
     leaving: Option<(String, bool)>,
+    /// Live terminal sessions of the outgoing workspace. Only unnamed
+    /// workspaces end their terminals when left without saving.
+    terminals: usize,
     opening: Option<String>,
     focus: usize,
     /// Selected save decision, kept separate from keyboard focus so moving to the
@@ -33,9 +36,15 @@ pub struct WorkspaceDialog {
 }
 
 impl WorkspaceDialog {
-    pub fn new(title: &'static str, action: &'static str, leaving: Option<(String, bool)>, opening: Option<String>,
+    pub fn new(title: &'static str, action: &'static str, leaving: Option<(String, bool)>, terminals: usize, opening: Option<String>,
         confirm: impl FnOnce(&mut helix_view::Editor, &mut crate::compositor::Compositor, Option<LeaveDecision>) + 'static) -> Self {
-        Self { title, action, leaving, opening, focus: 0, selected: None, confirm: Some(Box::new(confirm)) }
+        Self { title, action, leaving, terminals, opening, focus: 0, selected: None, confirm: Some(Box::new(confirm)) }
+    }
+
+    /// Whether to disclose that leaving without saving ends live terminals. Only
+    /// a never-saved workspace loses its identity, and with it its terminals.
+    fn shows_terminal_warning(&self) -> bool {
+        self.leaving.as_ref().is_some_and(|(_, named)| !*named) && self.terminals > 0
     }
 
     fn decisions(&self) -> &'static [LeaveDecision] {
@@ -100,7 +109,7 @@ impl Component for WorkspaceDialog {
     }
 
     fn render(&mut self, area: Rect, surface: &mut Buffer, cx: &mut Context) {
-        let leaving_rows = self.leaving.as_ref().map_or(0, |(_, named)| 2 + usize::from(*named) + 2);
+        let leaving_rows = self.leaving.as_ref().map_or(0, |(_, named)| 2 + usize::from(*named) + usize::from(self.shows_terminal_warning()) + 2);
         let height = (3 + leaving_rows + usize::from(self.opening.is_some()) * 2) as u16;
         let width = area.width.saturating_sub(4).min(72);
         if width < 24 || area.height < height { return; }
@@ -133,6 +142,9 @@ impl Component for WorkspaceDialog {
                 let focused = self.focus == index;
                 line(&format!("{} {}", if chosen { "(*)"} else { "( )"}, self.option_label(index)),
                     if focused || chosen { selected } else { normal });
+            }
+            if self.shows_terminal_warning() {
+                line(&format!("Leaving without saving ends {} live terminal session(s).", self.terminals), normal);
             }
             line(&rule, "ui.window");
         }
@@ -234,15 +246,21 @@ impl Component for WorkspaceActionDialog {
 
 const CLEAR_ID: &str = "primer-clear-saved-workspace";
 
+type ClearConfirm = Box<dyn FnOnce(&mut helix_view::Editor, &mut crate::compositor::Compositor)>;
+
+/// Confirmation for deleting a saved workspace. `terminals` is the number of
+/// parked terminal sessions owned by the workspace; confirming ends them,
+/// because the workspace can no longer be reopened to reach them.
 pub struct ClearSavedDialog {
     name: String,
+    terminals: usize,
     yes: bool,
-    confirm: Option<Box<dyn FnOnce(&mut helix_view::Editor)>>,
+    confirm: Option<ClearConfirm>,
 }
 
 impl ClearSavedDialog {
-    pub fn new(name: String, confirm: impl FnOnce(&mut helix_view::Editor) + 'static) -> Self {
-        Self { name, yes: false, confirm: Some(Box::new(confirm)) }
+    pub fn new(name: String, terminals: usize, confirm: impl FnOnce(&mut helix_view::Editor, &mut crate::compositor::Compositor) + 'static) -> Self {
+        Self { name, terminals, yes: false, confirm: Some(Box::new(confirm)) }
     }
 }
 
@@ -257,7 +275,7 @@ impl Component for ClearSavedDialog {
                 let confirm = if self.yes { self.confirm.take() } else { None };
                 EventResult::Consumed(Some(Box::new(move |compositor, cx| {
                     compositor.remove(CLEAR_ID);
-                    if let Some(confirm) = confirm { confirm(cx.editor); }
+                    if let Some(confirm) = confirm { confirm(cx.editor, compositor); }
                 })))
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Up | KeyCode::Down => {
@@ -270,7 +288,8 @@ impl Component for ClearSavedDialog {
 
     fn render(&mut self, area: Rect, surface: &mut Buffer, cx: &mut Context) {
         let width = area.width.saturating_sub(4).min(68);
-        let height = 8;
+        let warning = usize::from(self.terminals > 0);
+        let height = 8 + warning as u16;
         if width < 24 || area.height < height { return; }
         let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
         let theme = &cx.editor.theme;
@@ -286,11 +305,17 @@ impl Component for ClearSavedDialog {
         let normal = theme.get("ui.text");
         let selected = theme.get("ui.menu.selected");
         surface.set_stringn(x, popup.y + 1, &format!("Delete saved workspace {}?", self.name), (width - 4) as usize, normal);
-        surface.set_stringn(x, popup.y + 2, "Open buffers and project registration remain unchanged.", (width - 4) as usize, normal);
+        if warning > 0 {
+            surface.set_stringn(x, popup.y + 2, &format!("{} parked terminal session(s) will be ended.", self.terminals), (width - 4) as usize, normal);
+            surface.set_stringn(x, popup.y + 3, "Open buffers and project registration remain unchanged.", (width - 4) as usize, normal);
+        } else {
+            surface.set_stringn(x, popup.y + 2, "Open buffers and project registration remain unchanged.", (width - 4) as usize, normal);
+        }
+        let choices = popup.y + 4 + warning as u16;
         let center = popup.x + width / 2;
-        surface.set_string(center - 8, popup.y + 4, "  No  ", if !self.yes { selected } else { normal });
-        surface.set_string(center + 2, popup.y + 4, " Yes ", if self.yes { selected } else { normal });
-        surface.set_stringn(x, popup.y + 6, "Left/Right: Choose   Enter: Confirm   Esc: Cancel", (width - 4) as usize, normal);
+        surface.set_string(center - 8, choices, "  No  ", if !self.yes { selected } else { normal });
+        surface.set_string(center + 2, choices, " Yes ", if self.yes { selected } else { normal });
+        surface.set_stringn(x, popup.y + 6 + warning as u16, "Left/Right: Choose   Enter: Confirm   Esc: Cancel", (width - 4) as usize, normal);
     }
 }
 

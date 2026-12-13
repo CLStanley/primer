@@ -78,8 +78,9 @@ impl TerminalView {
         self.workspace_owner.as_ref()
     }
 
-    /// Reassign ownership, e.g. to adopt a parked session into a new workspace
-    /// instead of leaving it attached to an abandoned identity.
+    /// Reassign ownership. Only used to associate a never-saved workspace's
+    /// terminals with the identity it was just saved under; ordinary
+    /// transitions must never change ownership.
     pub fn set_workspace_owner(&mut self, owner: Option<crate::projects::sessions::WorkspaceRef>) {
         self.workspace_owner = owner;
     }

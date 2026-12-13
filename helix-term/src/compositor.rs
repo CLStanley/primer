@@ -208,14 +208,81 @@ impl Compositor {
         }).collect()
     }
 
-    /// Reassign every parked terminal's ownership to `owner`, so sessions left
-    /// behind by an abandoned workspace stay accessible instead of orphaned.
-    pub fn adopt_parked_terminals(&mut self, owner: &crate::projects::sessions::WorkspaceRef) {
+    /// Document id, session identity and ownership of every parked terminal.
+    pub fn parked_terminal_states(&self) -> Vec<(helix_view::DocumentId, String, Option<crate::projects::sessions::WorkspaceRef>)> {
+        self.parked_terminals.iter().filter_map(|(_, layer)| {
+            let terminal = layer.as_any().downcast_ref::<crate::ui::terminal::TerminalView>()?;
+            Some((terminal.document_id(), terminal.session_identity().to_owned(), terminal.workspace_owner().cloned()))
+        }).collect()
+    }
+
+    /// Re-associate only the parked terminals owned by `from` with `to`. This is
+    /// exclusively for associating a never-saved workspace's terminals with the
+    /// identity it was just saved under. Ordinary transitions never change
+    /// terminal ownership.
+    pub fn reassign_parked_terminals(&mut self,
+        from: &crate::projects::sessions::WorkspaceRef,
+        to: &crate::projects::sessions::WorkspaceRef) {
         for (_, layer) in self.parked_terminals.iter_mut() {
             if let Some(terminal) = layer.as_any_mut().downcast_mut::<crate::ui::terminal::TerminalView>() {
-                terminal.set_workspace_owner(Some(owner.clone()));
+                if terminal.workspace_owner() == Some(from) {
+                    terminal.set_workspace_owner(Some(to.clone()));
+                }
             }
         }
+    }
+
+    /// Terminate and remove the parked terminals owned by `owner`. Returns the
+    /// number of terminated sessions.
+    pub fn discard_parked_terminals(&mut self, owner: &crate::projects::sessions::WorkspaceRef) -> usize {
+        self.discard_parked_terminals_matching(|terminal| terminal.workspace_owner() == Some(owner))
+    }
+
+    /// Terminate and remove every parked terminal of `project`, whatever saved
+    /// workspace owned it. Used when a project is forgotten and its workspaces
+    /// are deleted, which would otherwise strand the sessions.
+    pub fn discard_parked_terminals_of_project(&mut self, project: &crate::projects::sessions::ProjectIdentity) -> usize {
+        self.discard_parked_terminals_matching(|terminal| terminal.workspace_owner()
+            .is_some_and(|owner| &owner.project == project))
+    }
+
+    /// Number of parked terminals owned by `owner`.
+    pub fn parked_terminal_count(&self, owner: &crate::projects::sessions::WorkspaceRef) -> usize {
+        self.parked_terminal_ids(Some(owner)).len()
+    }
+
+    /// Number of parked terminals belonging to any workspace of `project`.
+    pub fn parked_terminal_count_of_project(&self, project: &crate::projects::sessions::ProjectIdentity) -> usize {
+        self.parked_terminals.iter().filter(|(_, layer)| {
+            layer.as_any().downcast_ref::<crate::ui::terminal::TerminalView>()
+                .is_some_and(|terminal| terminal.workspace_owner()
+                    .is_some_and(|owner| &owner.project == project))
+        }).count()
+    }
+
+    /// Terminate and remove the parked terminals matching `discard`, ending each
+    /// PTY child like `shutdown_terminals` does. Returns the number terminated.
+    fn discard_parked_terminals_matching(&mut self, mut discard: impl FnMut(&crate::ui::terminal::TerminalView) -> bool) -> usize {
+        let mut terminated = 0;
+        self.parked_terminals.retain_mut(|entry| {
+            let layer = &mut entry.1;
+            let Some(terminal) = layer.as_any_mut().downcast_mut::<crate::ui::terminal::TerminalView>() else {
+                return true;
+            };
+            if !discard(terminal) {
+                return true;
+            }
+            let process = terminal.terminal_mut();
+            if !matches!(process.try_wait(), Ok(Some(_))) {
+                if let Err(error) = process.kill() {
+                    log::warn!("Could not terminate terminal child: {error}");
+                }
+            }
+            terminated += 1;
+            false
+        });
+        self.need_full_redraw();
+        terminated
     }
 
     pub fn restore_parked_terminals(&mut self, editor: &mut Editor, owner: Option<&crate::projects::sessions::WorkspaceRef>) -> Vec<helix_view::DocumentId> {
@@ -243,6 +310,27 @@ impl Compositor {
                 }
             }
         }
+    }
+
+    /// Terminate and remove a live terminal layer by document id, ending its PTY
+    /// child. The caller must close the editor buffer separately. Returns whether
+    /// a layer was removed.
+    pub fn discard_live_terminal(&mut self, id: helix_view::DocumentId) -> bool {
+        let Some(index) = self.layers.iter().position(|layer| {
+            layer.as_any().downcast_ref::<crate::ui::terminal::TerminalView>()
+                .is_some_and(|terminal| terminal.document_id() == id)
+        }) else { return false; };
+        let mut layer = self.layers.remove(index);
+        if let Some(terminal) = layer.as_any_mut().downcast_mut::<crate::ui::terminal::TerminalView>() {
+            let process = terminal.terminal_mut();
+            if !matches!(process.try_wait(), Ok(Some(_))) {
+                if let Err(error) = process.kill() {
+                    log::warn!("Could not terminate terminal child: {error}");
+                }
+            }
+        }
+        self.need_full_redraw();
+        true
     }
 
     pub fn has_live_terminals(&self) -> bool {
