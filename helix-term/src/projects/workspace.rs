@@ -149,6 +149,7 @@ pub fn transition_with_terminals(
     target_owner: Option<&WorkspaceRef>,
     store_path: &Path,
 ) -> Result<()> {
+    let started = std::time::Instant::now();
     let root = outgoing.map(|(_, _, root)| root);
     let owner = outgoing.map(|(identity, workspace, _)| WorkspaceRef::new(identity.clone(), workspace.clone()));
     let buffers = check_clean(editor, root, true)?;
@@ -182,6 +183,8 @@ pub fn transition_with_terminals(
         snapshot.workspace = target.clone();
         persist(identity, target, &save, snapshot, store_path)?;
     }
+    log::debug!("Workspace transition preparation: {:?}", started.elapsed());
+    let detach_started = std::time::Instant::now();
     for id in terminals {
         let name = editor.terminal_names.get(&id).cloned().unwrap_or_else(|| "terminal".into());
         ensure!(compositor.park_terminal(id, name), "Terminal could not be parked");
@@ -198,6 +201,8 @@ pub fn transition_with_terminals(
         compositor.restore_parked_terminals(editor, owner.as_ref());
         return Err(error);
     }
+    log::debug!("Workspace transition detach: {:?}", detach_started.elapsed());
+    let restore_started = std::time::Instant::now();
     if let Some((snapshot, mounted_root)) = incoming {
         let mut parked = compositor.parked_terminal_ids(target_owner);
         // Legacy snapshots have no identities; retain their positional behavior.
@@ -252,6 +257,7 @@ pub fn transition_with_terminals(
             editor.switch(id, helix_view::editor::Action::Replace);
         }
     }
+    log::debug!("Workspace transition restore: {:?}", restore_started.elapsed());
     // Terminal lifecycle for a never-saved outgoing workspace, applied only
     // after the rest of the transition succeeded.
     if outgoing_unsaved {
@@ -280,6 +286,7 @@ pub fn transition_with_terminals(
             WorkspaceSave::Update => {}
         }
     }
+    log::debug!("Workspace transition total: {:?}", started.elapsed());
     Ok(())
 }
 
