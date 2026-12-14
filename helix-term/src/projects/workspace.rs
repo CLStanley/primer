@@ -135,7 +135,11 @@ pub fn transition(
 }
 
 /** Transition with live terminal preservation. Validate and save before detaching
- * any PTY. The caller activates the target only after this returns successfully. */
+ * any PTY. The caller activates the target only after this returns successfully.
+ *
+ * The transition is not an atomic transaction: failure paths reattach parked
+ * terminals where possible, but full partial-transition recovery is deferred
+ * (see docs/projects-implementation-plan.md). */
 pub fn transition_with_terminals(
     editor: &mut Editor,
     compositor: &mut crate::compositor::Compositor,
@@ -255,8 +259,12 @@ pub fn transition_with_terminals(
             WorkspaceSave::Skip => {
                 if let Some((identity, workspace, _)) = outgoing {
                     // Discarding ended the workspace, so parked sessions under
-                    // its lost identity would be inaccessible. End them.
-                    compositor.discard_parked_terminals(&WorkspaceRef::new(identity.clone(), workspace.clone()));
+                    // its lost identity would be inaccessible. End them; sessions
+                    // that cannot be terminated stay parked and are reported.
+                    let (_, failures) = compositor.discard_parked_terminals(&WorkspaceRef::new(identity.clone(), workspace.clone()));
+                    if !failures.is_empty() {
+                        editor.set_error(format!("{} parked terminal session(s) could not be terminated: {}", failures.len(), failures.join("; ")));
+                    }
                 }
             },
             WorkspaceSave::New(new_workspace, _) => {

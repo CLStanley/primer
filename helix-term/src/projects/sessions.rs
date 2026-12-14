@@ -170,8 +170,10 @@ impl SessionStore {
                 let legacy: LegacyStore = serde_json::from_slice(&bytes).context("Invalid project session store")?;
                 anyhow::ensure!(legacy.version == 1);
                 // Migrated workspaces keep their data and become the project default.
-                // Each receives a fresh identity; the migration is then written back
-                // atomically so the identity is stable across later reads.
+                // Each receives a fresh identity; the migration is written back
+                // atomically before those identities are handed out, so a failed
+                // write cannot leak identities that were never persisted. The
+                // original version 1 store stays on disk for a later retry.
                 let store = Self { version: VERSION, sessions: legacy.sessions.into_iter().map(|snapshot| WorkspaceSnapshot {
                     workspace: WorkspaceId::new(),
                     name: None,
@@ -183,11 +185,7 @@ impl SessionStore {
                     terminals: snapshot.terminals,
                     layout: snapshot.layout,
                 }).collect() };
-                // A failed write leaves the original store intact and is not fatal:
-                // the migrated data is still returned, and a later read retries.
-                if let Err(error) = store.save(path) {
-                    log::warn!("Could not persist project session migration: {error:#}");
-                }
+                store.save(path).context("Could not persist project session migration")?;
                 Ok(store)
             }
             version => anyhow::bail!("Unsupported project session version: {version}"),
@@ -709,29 +707,35 @@ mod tests {
     }
 
     #[test]
-    fn migration_survives_a_failed_store_write() {
+    fn failed_migration_persistence_reports_error_and_preserves_original() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("sessions.json");
         write_legacy_store(&path);
-        let project = ProjectIdentity::Local { root: PathBuf::from("/code") };
+        let original = fs::read(&path).unwrap();
         // Make the directory read-only so the migrated store cannot be written.
-        let original = fs::metadata(directory.path()).unwrap().permissions();
-        let mut readonly = original.clone();
+        let permissions = fs::metadata(directory.path()).unwrap().permissions();
+        let mut readonly = permissions.clone();
         readonly.set_readonly(true);
         fs::set_permissions(directory.path(), readonly).unwrap();
-        // The read must still succeed and return the migrated data even though
-        // persisting the migration fails.
-        let store = SessionStore::read(&path).unwrap();
-        let workspaces = store.workspaces(&project);
-        let migrated = workspaces.first().expect("migrated workspace");
-        assert_eq!(migrated.documents[0].path, PathBuf::from("/code/main.rs"));
+        let result = SessionStore::read(&path);
         // Restore the original permissions so cleanup can remove the directory.
-        fs::set_permissions(directory.path(), original).unwrap();
-        // Either the write was impossible (original version 1 file intact) or the
-        // environment ignored the read-only bit (file migrated); both preserve data.
+        fs::set_permissions(directory.path(), permissions).unwrap();
+        if let Ok(store) = result {
+            // The environment ignored the read-only bit (e.g. running as root),
+            // so the migration was persisted and may be handed out safely.
+            let header: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(header["version"], 2);
+            let project = ProjectIdentity::Local { root: PathBuf::from("/code") };
+            assert!(!store.workspaces(&project).is_empty());
+            return;
+        }
+        // A failed write must not hand out identities that were never persisted:
+        // the read fails and the original version 1 store is preserved for a retry.
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains("migration"), "error must explain the migration failure: {error:#}");
+        assert_eq!(fs::read(&path).unwrap(), original, "the original store must stay intact");
         let header: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert!(header["version"] == 1 || header["version"] == 2);
-        assert!(!migrated.documents.is_empty());
+        assert_eq!(header["version"], 1);
     }
 
     fn write_legacy_store(path: &Path) {

@@ -704,13 +704,106 @@ mod test {
         assert!(compositor.parked_terminal_states().iter()
             .any(|(id, identity, parked_owner)| *id == term_id && *identity == identity_str && parked_owner.as_ref() == Some(&owner)));
         // Deleting the workspace ends its parked terminals (after confirmation).
-        let terminated = delete_saved_workspace(&mut app.editor, &mut compositor, &store_path, &identity, &workspace)?;
+        let (terminated, failures) = delete_saved_workspace(&mut app.editor, &mut compositor, &store_path, &identity, &workspace)?;
         assert_eq!(terminated, 1);
+        assert!(failures.is_empty(), "no termination failure is expected: {failures:?}");
         assert!(terminal_states(&app.editor, &mut compositor).is_empty(), "parked terminals must end with the workspace");
         assert!(!compositor.has_live_terminals());
         let store = SessionStore::read(&store_path)?;
         assert!(store.get_workspace(&identity, &workspace).is_none());
         let _ = compositor.shutdown_terminals();
+        Ok(())
+    }
+
+    /// Forgetting a project ends every terminal session it owns, live and
+    /// parked, which the confirmation must disclose, and keeps every other
+    /// project's sessions untouched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forget_project_ends_disclosed_terminals_and_keeps_others() -> anyhow::Result<()> {
+        use helix_term::commands::end_project_terminals;
+        use helix_term::projects::sessions::{ProjectIdentity, WorkspaceId, WorkspaceRef};
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        std::fs::create_dir(&dir_a)?;
+        std::fs::create_dir(&dir_b)?;
+        let identity_a = ProjectIdentity::Local { root: dir_a.clone() };
+        let identity_b = ProjectIdentity::Local { root: dir_b.clone() };
+        let mut app = AppBuilder::new().build()?;
+        let mut compositor = helix_term::compositor::Compositor::new(helix_view::graphics::Rect::new(0, 0, 80, 24));
+        // Project A holds one live and one parked terminal; project B the same.
+        let owner_a = WorkspaceRef::new(identity_a.clone(), WorkspaceId::new());
+        let owner_b = WorkspaceRef::new(identity_b.clone(), WorkspaceId::new());
+        let t1 = spawn_owned_terminal(&mut app.editor, &mut compositor, Some(owner_a.clone()), &dir_a)?;
+        let t1_identity = terminal_identity(&mut compositor, t1);
+        let t2 = spawn_owned_terminal(&mut app.editor, &mut compositor, Some(owner_a.clone()), &dir_a)?;
+        let t2_identity = terminal_identity(&mut compositor, t2);
+        let t3 = spawn_owned_terminal(&mut app.editor, &mut compositor, Some(owner_b.clone()), &dir_b)?;
+        let t3_identity = terminal_identity(&mut compositor, t3);
+        let t4 = spawn_owned_terminal(&mut app.editor, &mut compositor, Some(owner_b.clone()), &dir_b)?;
+        let t4_identity = terminal_identity(&mut compositor, t4);
+        assert!(compositor.park_terminal(t2, "shell".to_owned()));
+        assert!(app.editor.close_document(t2, false).is_ok(), "terminal buffer must close");
+        assert!(compositor.park_terminal(t4, "shell".to_owned()));
+        assert!(app.editor.close_document(t4, false).is_ok(), "terminal buffer must close");
+        // The confirmation discloses every session that forgetting will end,
+        // live and parked, for the project being forgotten.
+        let disclosed_a = compositor.live_terminal_count_of_project(&identity_a) + compositor.parked_terminal_count_of_project(&identity_a);
+        let disclosed_b = compositor.live_terminal_count_of_project(&identity_b) + compositor.parked_terminal_count_of_project(&identity_b);
+        assert_eq!(disclosed_a, 2, "live and parked sessions of the project must both be disclosed");
+        assert_eq!(disclosed_b, 2);
+        // Ending the project's terminals ends exactly its disclosed sessions.
+        let (ended, failures) = end_project_terminals(&mut app.editor, &mut compositor, &identity_a);
+        assert_eq!(ended, disclosed_a, "every disclosed session must actually end");
+        assert!(failures.is_empty(), "no termination failure is expected: {failures:?}");
+        let states = terminal_states(&app.editor, &mut compositor);
+        let remaining: Vec<&String> = states.iter()
+            .filter(|(id, _, _, _)| id == &t1_identity || id == &t2_identity).map(|(id, _, _, _)| id).collect();
+        assert!(remaining.is_empty(), "the forgotten project's sessions must all end");
+        assert_eq!(compositor.live_terminal_count_of_project(&identity_a) + compositor.parked_terminal_count_of_project(&identity_a), 0);
+        // The other project's sessions are untouched; the live one still runs.
+        assert_terminal(&app.editor, &mut compositor, &t3_identity, &owner_b, true);
+        assert_terminal(&app.editor, &mut compositor, &t4_identity, &owner_b, false);
+        let _ = compositor.shutdown_terminals();
+        Ok(())
+    }
+
+    /// Termination counts must only claim sessions that actually ended: a
+    /// session whose process already exited counts as terminated without
+    /// error, and an unknown terminal is never reported as terminated.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn discard_only_counts_sessions_it_terminated() -> anyhow::Result<()> {
+        use helix_term::projects::sessions::{ProjectIdentity, WorkspaceId, WorkspaceRef};
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let identity = ProjectIdentity::Local { root: root.clone() };
+        let owner = WorkspaceRef::new(identity.clone(), WorkspaceId::new());
+        let mut app = AppBuilder::new().build()?;
+        let mut compositor = helix_term::compositor::Compositor::new(helix_view::graphics::Rect::new(0, 0, 80, 24));
+        // An unassigned document id can never be a live terminal.
+        let unknown = app.editor.next_document_id;
+        let discarded = compositor.discard_live_terminal(unknown);
+        assert!(matches!(discarded, Ok(false)), "an unknown terminal must not be reported as terminated: {discarded:?}");
+        // A session whose process already exited is terminated without error.
+        let exited = helix_term::terminal::runtime::RunningTerminal::spawn("sh", &["-c", "exit 0"], &root, 80, 24, 10)?;
+        let id = app.editor.new_file(helix_view::editor::Action::Load);
+        app.editor.terminal_documents.insert(id);
+        compositor.push(Box::new(helix_term::ui::terminal::TerminalView::new(exited, id)
+            .with_workspace(Some(owner), root.clone())));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let terminal = compositor.find_terminal_document(id).expect("terminal layer present");
+            if matches!(terminal.terminal_mut().try_wait(), Ok(Some(_))) { break; }
+            assert!(std::time::Instant::now() < deadline, "the exited process was never reaped");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(compositor.park_terminal(id, "shell".to_owned()));
+        assert!(app.editor.close_document(id, false).is_ok(), "terminal buffer must close");
+        let (terminated, failures) = compositor.discard_parked_terminals_of_project(&identity);
+        assert_eq!(terminated, 1, "an already-exited session counts as terminated");
+        assert!(failures.is_empty(), "an already-exited session must not fail: {failures:?}");
+        assert!(!compositor.has_live_terminals());
         Ok(())
     }
 

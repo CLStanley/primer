@@ -3964,39 +3964,49 @@ fn primer_project_clear_saved(cx: &mut Context) {
         let reference = crate::projects::sessions::WorkspaceRef::new(identity.clone(), workspace.clone());
         let parked = compositor.parked_terminal_count(&reference);
         compositor.push(Box::new(ui::workspace_dialog::ClearSavedDialog::new(name, parked, move |editor, compositor| {
-            let result = (|| -> anyhow::Result<usize> {
+            let result = (|| -> anyhow::Result<(usize, Vec<String>)> {
                 anyhow::ensure!(editor.active_project_root.as_ref() == Some(&root) && workspace_identity(&root)? == identity, "Active project changed; retry");
                 anyhow::ensure!(active_workspace_id(editor).as_ref() == Some(&workspace), "Active workspace changed; retry");
                 delete_saved_workspace(editor, compositor, &path, &identity, &workspace)
             })();
             match result {
-                Ok(terminated) => editor.set_status(if terminated > 0 {
-                    format!("Saved workspace deleted; {terminated} terminal session(s) ended")
-                } else {
-                    "Saved workspace deleted; open buffers unchanged".to_owned()
-                }),
+                Ok((terminated, failures)) => report_workspace_deletion(editor, "Saved workspace deleted", terminated, failures),
                 Err(error) => editor.set_error(error.to_string()),
             }
         })));
     }));
 }
 
+/// Report the outcome of deleting a saved workspace and ending its parked
+/// terminal sessions. Terminations that failed are reported as errors instead
+/// of being counted as ended sessions.
+fn report_workspace_deletion(editor: &mut Editor, deleted: &str, terminated: usize, failures: Vec<String>) {
+    if !failures.is_empty() {
+        editor.set_error(format!("{deleted}, but {} terminal session(s) could not be terminated: {}", failures.len(), failures.join("; ")));
+    } else if terminated > 0 {
+        editor.set_status(format!("{deleted}; {terminated} terminal session(s) ended"));
+    } else {
+        editor.set_status(format!("{deleted}; open buffers unchanged"));
+    }
+}
+
 /// Delete a saved workspace and end its parked terminal sessions, which would
 /// otherwise be inaccessible without a saved workspace to return to. Returns
-/// the number of terminated terminals. Live buffers are never touched; when the
-/// deleted workspace is active, its live identity is kept for terminal
+/// the number of terminated terminals and descriptions of sessions that could
+/// not be terminated; those sessions are kept. Live buffers are never touched;
+/// when the deleted workspace is active, its live identity is kept for terminal
 /// ownership and only the stale display name is cleared.
 pub fn delete_saved_workspace(editor: &mut Editor, compositor: &mut Compositor, store_path: &Path,
-    identity: &crate::projects::sessions::ProjectIdentity, workspace: &crate::projects::sessions::WorkspaceId) -> anyhow::Result<usize> {
+    identity: &crate::projects::sessions::ProjectIdentity, workspace: &crate::projects::sessions::WorkspaceId) -> anyhow::Result<(usize, Vec<String>)> {
     use crate::projects::sessions::{SessionStore, WorkspaceRef};
     let mut store = SessionStore::read(store_path)?;
     anyhow::ensure!(store.remove(identity, workspace), "Workspace no longer exists");
     store.save(store_path)?;
-    let terminated = compositor.discard_parked_terminals(&WorkspaceRef::new(identity.clone(), workspace.clone()));
+    let (terminated, failures) = compositor.discard_parked_terminals(&WorkspaceRef::new(identity.clone(), workspace.clone()));
     if active_workspace_id(editor).as_ref() == Some(workspace) {
         editor.active_workspace_name = None;
     }
-    Ok(terminated)
+    Ok((terminated, failures))
 }
 
 fn primer_project_forget(cx: &mut Context) {
@@ -4030,13 +4040,19 @@ fn primer_project_forget(cx: &mut Context) {
         cx.jobs.callback(async move {
             Ok(Callback::EditorCompositor(Box::new(move |editor, compositor| {
             let expected_name = name.clone();
-            // Disclose terminal sessions that forgetting will end, so the
-            // typed-name confirmation is informed.
-            let parked = workspace_identity(&root).ok()
-                .map(|identity| compositor.parked_terminal_count_of_project(&identity))
-                .unwrap_or(0);
-            let prompt_label = if parked > 0 {
-                format!("Forget {name} and end {parked} parked terminal session(s)? Type {name}: ")
+            // Resolve the project identity once: disclosure and cleanup must use
+            // the same validated identity, and a failure must not silently
+            // understate the sessions that forgetting will end.
+            let identity = match workspace_identity(&root) {
+                Ok(identity) => identity,
+                Err(error) => { editor.set_error(format!("Could not resolve project identity: {error}")); return; }
+            };
+            // Disclose every terminal session that forgetting will end, live and
+            // parked, so the typed-name confirmation is informed.
+            let sessions = compositor.parked_terminal_count_of_project(&identity)
+                + compositor.live_terminal_count_of_project(&identity);
+            let prompt_label = if sessions > 0 {
+                format!("Forget {name} and end {sessions} terminal session(s)? Type {name}: ")
             } else {
                 format!("Forget project? Type {name}: ")
             };
@@ -4050,13 +4066,16 @@ fn primer_project_forget(cx: &mut Context) {
                         cx.editor.set_error(format!("Project name does not match. Type {expected_name} to confirm."));
                         return;
                     }
+                    let identity = identity.clone();
                     let result = (|| -> anyhow::Result<()> {
                         let mut registry = ProjectRegistry::read(&path)?;
-                        let identity = workspace_identity(&root)?;
                         let session_path = crate::projects::sessions::SessionStore::default_path()?;
                         let mut store = crate::projects::sessions::SessionStore::read(&session_path)?;
                         forget_scoped_project(&mut registry, &root)?;
                         store.clear(&identity);
+                        // Each file is saved atomically, but the registry and the
+                        // session store are not one transaction; reconciling a
+                        // partial forget is deferred (see docs/projects-implementation-plan.md).
                         store.save(&session_path)?;
                         registry.save(&path)
                     })();
@@ -4066,26 +4085,15 @@ fn primer_project_forget(cx: &mut Context) {
                                 cx.editor.clear_project_context();
                             }
                             cx.editor.set_status(format!("Forgot {name}; project files unchanged"));
-                            // End the project's terminals: its saved workspaces are
-                            // deleted, so parked sessions would become inaccessible,
-                            // and live sessions of the active workspace would belong
-                            // to a project that no longer exists.
-                            let (end_root, end_name) = (root.clone(), name.clone());
+                            // End the project's terminals with the identity
+                            // validated above, so cleanup matches confirmation.
+                            let end_name = name.clone();
                             cx.jobs.callback(async move {
                                 Ok(Callback::EditorCompositor(Box::new(move |editor, compositor| {
-                                    let Ok(identity) = workspace_identity(&end_root) else { return; };
-                                    let mut ended = compositor.discard_parked_terminals_of_project(&identity);
-                                    let live: Vec<helix_view::DocumentId> = editor.terminal_documents.iter().copied()
-                                        .filter(|id| compositor.find_terminal_document(*id)
-                                            .and_then(|terminal| terminal.workspace_owner())
-                                            .is_some_and(|owner| owner.project == identity))
-                                        .collect();
-                                    for &id in &live {
-                                        compositor.discard_live_terminal(id);
-                                        let _ = editor.close_document(id, false);
-                                    }
-                                    ended += live.len();
-                                    if ended > 0 {
+                                    let (ended, failures) = end_project_terminals(editor, compositor, &identity);
+                                    if !failures.is_empty() {
+                                        editor.set_error(format!("Forgot {end_name}, but {} terminal session(s) could not be terminated: {}", failures.len(), failures.join("; ")));
+                                    } else if ended > 0 {
                                         editor.set_status(format!("Forgot {end_name}; {ended} terminal session(s) ended"));
                                     }
                                 })))
@@ -4104,6 +4112,33 @@ fn primer_project_forget(cx: &mut Context) {
         });
     });
     cx.push_layer(Box::new(overlaid(picker.with_title("Forget Project"))));
+}
+
+/// End every terminal session of a project: the parked sessions of its saved
+/// workspaces, which would otherwise become inaccessible, and the live sessions
+/// owned by them. Returns the number of sessions ended and descriptions of
+/// sessions that could not be terminated; those sessions are kept so their
+/// processes stay accessible.
+pub fn end_project_terminals(editor: &mut Editor, compositor: &mut Compositor,
+    identity: &crate::projects::sessions::ProjectIdentity) -> (usize, Vec<String>) {
+    let (mut ended, mut failures) = compositor.discard_parked_terminals_of_project(identity);
+    let live: Vec<helix_view::DocumentId> = editor.terminal_documents.iter().copied()
+        .filter(|id| compositor.find_terminal_document(*id)
+            .and_then(|terminal| terminal.workspace_owner())
+            .is_some_and(|owner| &owner.project == identity))
+        .collect();
+    for &id in &live {
+        let terminal_name = editor.terminal_names.get(&id).cloned().unwrap_or_else(|| "terminal".to_owned());
+        match compositor.discard_live_terminal(id) {
+            Ok(true) => {
+                let _ = editor.close_document(id, false);
+                ended += 1;
+            }
+            Ok(false) => {}
+            Err(error) => failures.push(format!("{terminal_name}: {error}")),
+        }
+    }
+    (ended, failures)
 }
 
 /// Pick a previously visited Git repository or manually added directory.
@@ -4256,11 +4291,7 @@ fn workspace_action(compositor: &mut Compositor, store_path: PathBuf,
                     let parked = compositor.parked_terminal_count(&reference);
                     compositor.push(Box::new(crate::ui::workspace_dialog::ClearSavedDialog::new(delete_name, parked, move |editor, compositor| {
                         match delete_saved_workspace(editor, compositor, &store_path, &identity, &workspace) {
-                            Ok(terminated) => editor.set_status(if terminated > 0 {
-                                format!("Workspace deleted; {terminated} terminal session(s) ended")
-                            } else {
-                                "Workspace deleted; open buffers unchanged".to_owned()
-                            }),
+                            Ok((terminated, failures)) => report_workspace_deletion(editor, "Workspace deleted", terminated, failures),
                             Err(error) => editor.set_error(error.to_string()),
                         }
                     })));

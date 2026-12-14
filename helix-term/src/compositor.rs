@@ -233,15 +233,19 @@ impl Compositor {
     }
 
     /// Terminate and remove the parked terminals owned by `owner`. Returns the
-    /// number of terminated sessions.
-    pub fn discard_parked_terminals(&mut self, owner: &crate::projects::sessions::WorkspaceRef) -> usize {
+    /// number of terminated sessions and descriptions of sessions that could
+    /// not be terminated; those sessions are kept so their processes stay
+    /// accessible.
+    pub fn discard_parked_terminals(&mut self, owner: &crate::projects::sessions::WorkspaceRef) -> (usize, Vec<String>) {
         self.discard_parked_terminals_matching(|terminal| terminal.workspace_owner() == Some(owner))
     }
 
     /// Terminate and remove every parked terminal of `project`, whatever saved
     /// workspace owned it. Used when a project is forgotten and its workspaces
-    /// are deleted, which would otherwise strand the sessions.
-    pub fn discard_parked_terminals_of_project(&mut self, project: &crate::projects::sessions::ProjectIdentity) -> usize {
+    /// are deleted, which would otherwise strand the sessions. Returns the
+    /// number of terminated sessions and descriptions of sessions that could
+    /// not be terminated; those sessions are kept.
+    pub fn discard_parked_terminals_of_project(&mut self, project: &crate::projects::sessions::ProjectIdentity) -> (usize, Vec<String>) {
         self.discard_parked_terminals_matching(|terminal| terminal.workspace_owner()
             .is_some_and(|owner| &owner.project == project))
     }
@@ -260,10 +264,23 @@ impl Compositor {
         }).count()
     }
 
+    /// Number of live terminals belonging to any workspace of `project`.
+    pub fn live_terminal_count_of_project(&self, project: &crate::projects::sessions::ProjectIdentity) -> usize {
+        self.layers.iter().filter_map(|layer| {
+            layer.as_any().downcast_ref::<crate::ui::terminal::TerminalView>()
+        }).filter(|terminal| {
+            terminal.workspace_owner().is_some_and(|owner| &owner.project == project)
+        }).count()
+    }
+
     /// Terminate and remove the parked terminals matching `discard`, ending each
-    /// PTY child like `shutdown_terminals` does. Returns the number terminated.
-    fn discard_parked_terminals_matching(&mut self, mut discard: impl FnMut(&crate::ui::terminal::TerminalView) -> bool) -> usize {
+    /// PTY child like `shutdown_terminals` does. Returns the number terminated
+    /// and descriptions of sessions that could not be terminated. A session
+    /// whose child could not be terminated is kept, so the process is not lost
+    /// behind a false success report.
+    fn discard_parked_terminals_matching(&mut self, mut discard: impl FnMut(&crate::ui::terminal::TerminalView) -> bool) -> (usize, Vec<String>) {
         let mut terminated = 0;
+        let mut failures = Vec::new();
         self.parked_terminals.retain_mut(|entry| {
             let layer = &mut entry.1;
             let Some(terminal) = layer.as_any_mut().downcast_mut::<crate::ui::terminal::TerminalView>() else {
@@ -276,13 +293,15 @@ impl Compositor {
             if !matches!(process.try_wait(), Ok(Some(_))) {
                 if let Err(error) = process.kill() {
                     log::warn!("Could not terminate terminal child: {error}");
+                    failures.push(format!("{}: {error}", entry.0));
+                    return true;
                 }
             }
             terminated += 1;
             false
         });
         self.need_full_redraw();
-        terminated
+        (terminated, failures)
     }
 
     pub fn restore_parked_terminals(&mut self, editor: &mut Editor, owner: Option<&crate::projects::sessions::WorkspaceRef>) -> Vec<helix_view::DocumentId> {
@@ -313,24 +332,30 @@ impl Compositor {
     }
 
     /// Terminate and remove a live terminal layer by document id, ending its PTY
-    /// child. The caller must close the editor buffer separately. Returns whether
-    /// a layer was removed.
-    pub fn discard_live_terminal(&mut self, id: helix_view::DocumentId) -> bool {
+    /// child. The caller must close the editor buffer separately, and only on
+    /// success. Returns `Ok(false)` when no such layer exists, or `Err` when the
+    /// PTY child could not be terminated; the layer is then kept, so the process
+    /// is not lost behind a false success report.
+    pub fn discard_live_terminal(&mut self, id: helix_view::DocumentId) -> Result<bool, String> {
         let Some(index) = self.layers.iter().position(|layer| {
             layer.as_any().downcast_ref::<crate::ui::terminal::TerminalView>()
                 .is_some_and(|terminal| terminal.document_id() == id)
-        }) else { return false; };
+        }) else { return Ok(false); };
         let mut layer = self.layers.remove(index);
         if let Some(terminal) = layer.as_any_mut().downcast_mut::<crate::ui::terminal::TerminalView>() {
             let process = terminal.terminal_mut();
             if !matches!(process.try_wait(), Ok(Some(_))) {
                 if let Err(error) = process.kill() {
                     log::warn!("Could not terminate terminal child: {error}");
+                    // Keep the layer so the session stays accessible.
+                    self.layers.insert(index, layer);
+                    self.need_full_redraw();
+                    return Err(error.to_string());
                 }
             }
         }
         self.need_full_redraw();
-        true
+        Ok(true)
     }
 
     pub fn has_live_terminals(&self) -> bool {
