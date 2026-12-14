@@ -2195,12 +2195,6 @@ impl Editor {
 
     // ??? possible use for integration tests
     pub fn open(&mut self, path: &Path, action: Action) -> Result<DocumentId, DocumentOpenError> {
-        self.open_prepared(path, action, None)
-    }
-
-    /// Register a document prepared off the editor thread, preserving normal open semantics.
-    /// The caller must supply a document loaded from this path using the current configuration.
-    pub fn open_prepared(&mut self, path: &Path, action: Action, prepared: Option<Document>) -> Result<DocumentId, DocumentOpenError> {
         let path = helix_stdx::path::canonicalize(path);
         let id = self.document_id_by_path(&path);
 
@@ -2208,16 +2202,13 @@ impl Editor {
             id
         } else {
             let started = std::time::Instant::now();
-            let mut doc = match prepared {
-                Some(doc) => doc,
-                None => Document::open(
-                    &path,
-                    None,
-                    true,
-                    self.config.clone(),
-                    self.syn_loader.clone(),
-                )?,
-            };
+            let mut doc = Document::open(
+                &path,
+                None,
+                true,
+                self.config.clone(),
+                self.syn_loader.clone(),
+            )?;
 
             log::debug!("Workspace open {:?}: document initialization {:?}", path, started.elapsed());
             let started = std::time::Instant::now();
