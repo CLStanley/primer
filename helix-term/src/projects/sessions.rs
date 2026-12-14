@@ -468,6 +468,37 @@ pub fn restore_ordered(
     for index in 0..terminal_count {
         if !order.contains(&BufferOrder::Terminal(index)) { order.push(BufferOrder::Terminal(index)); }
     }
+    // Prepare independent documents concurrently, but register them in saved buffer order.
+    // Keep editor state, events, LSP and terminal attachment on the editor thread.
+    let mut prepared = std::collections::BTreeMap::new();
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+    if workers > 1 && paths.len() > 1 {
+        let started = std::time::Instant::now();
+        let pending: Vec<_> = paths.iter().enumerate()
+            .filter(|(_, path)| editor.document_id_by_path(path).is_none())
+            .collect();
+        let config = &editor.config;
+        let loader = &editor.syn_loader;
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        std::thread::scope(|scope| {
+            for batch in pending.chunks(workers) {
+                let handles: Vec<_> = batch.iter().map(|&(index, path)| {
+                    let runtime = runtime.clone();
+                    (index, std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let _guard = runtime.as_ref().map(|handle| handle.enter());
+                        helix_view::Document::open(path, None, true, config.clone(), loader.clone())
+                    }))
+                }).collect();
+                for (index, handle) in handles {
+                    // A failed worker spawn falls back to the ordinary sequential open.
+                    if let Ok(handle) = handle {
+                        prepared.insert(index, handle.join().expect("document preparation worker panicked"));
+                    }
+                }
+            }
+        });
+        log::debug!("Workspace restore parallel preparation: {:?}", started.elapsed());
+    }
     let mut terminals = vec![None; terminal_count];
     for entry in order {
         let index = match entry {
@@ -484,7 +515,8 @@ pub fn restore_ordered(
         let (path, saved) = (&paths[index], &snapshot.documents[index]);
         let action = if editor.tree.is_empty() { Action::VerticalSplit } else { Action::Load };
         let started = std::time::Instant::now();
-        let id = editor.open(path, action)?;
+        let document = prepared.remove(&index).transpose()?;
+        let id = editor.open_prepared(path, action, document)?;
         log::debug!("Workspace restore document {index}: {:?}", started.elapsed());
         ids.insert(saved.path.clone(), id);
         let view_id = editor.tree.focus;
