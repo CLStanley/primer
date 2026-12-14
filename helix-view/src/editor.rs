@@ -2201,6 +2201,7 @@ impl Editor {
         let id = if let Some(id) = id {
             id
         } else {
+            let started = std::time::Instant::now();
             let mut doc = Document::open(
                 &path,
                 None,
@@ -2209,6 +2210,8 @@ impl Editor {
                 self.syn_loader.clone(),
             )?;
 
+            log::debug!("Workspace open {:?}: document initialization {:?}", path, started.elapsed());
+            let started = std::time::Instant::now();
             let diagnostics =
                 Editor::doc_diagnostics(&self.language_servers, &self.diagnostics, &doc);
             doc.replace_diagnostics(diagnostics, &[], None);
@@ -2224,14 +2227,19 @@ impl Editor {
                 self.diff_providers.get_current_head_name(&path, trust_full),
             );
 
+            log::debug!("Workspace open {:?}: diagnostics and VCS {:?}", path, started.elapsed());
+            let started = std::time::Instant::now();
             let id = self.new_document(doc);
             self.launch_language_servers(id);
 
+            log::debug!("Workspace open {:?}: registration and LSP {:?}", path, started.elapsed());
+            let started = std::time::Instant::now();
             helix_event::dispatch(DocumentDidOpen {
                 editor: self,
                 doc: id,
             });
 
+            log::debug!("Workspace open {:?}: open event {:?}", path, started.elapsed());
             id
         };
 
