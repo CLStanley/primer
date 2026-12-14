@@ -690,7 +690,7 @@ impl EditorView {
         bufferline_inactive.bg = Some(helix_view::graphics::Color::Reset);
 
         let mut x = viewport.x;
-        let current_doc = view!(editor).doc;
+        let current_doc = editor.tree.try_get(editor.tree.focus).map(|view| view.doc);
         for doc in editor.documents() {
             let fname = if editor.terminal_documents.contains(&doc.id()) {
                 editor.terminal_names.get(&doc.id()).cloned().unwrap_or_else(|| "terminal".to_owned())
@@ -700,7 +700,7 @@ impl EditorView {
                     .to_string_lossy().into_owned()
             };
 
-            let active = current_doc == doc.id();
+            let active = current_doc == Some(doc.id());
             // Buffer tabs use color and weight for selection, not underlining.
             let style = if active {
                 bufferline_active.add_modifier(Modifier::BOLD)
@@ -1202,7 +1202,10 @@ fn workspace_trust_indicator_visible(editor: &Editor) -> bool {
     {
         return false;
     }
-    let (_, doc) = helix_view::current_ref!(editor);
+    let Some(doc) = editor.tree.try_get(editor.tree.focus)
+        .and_then(|view| editor.document(view.doc)) else {
+        return false;
+    };
     editor
         .workspace_trust
         .restricted_for_doc(doc.workspace_root(), doc.servers_to_load())
@@ -1760,12 +1763,17 @@ impl Component for EditorView {
             }
         }
 
-        if let Some(completion) = self.completion.as_mut() {
-            completion.render(area, surface, cx);
+        if cx.editor.tree.try_get(cx.editor.tree.focus).is_some() {
+            if let Some(completion) = self.completion.as_mut() {
+                completion.render(area, surface, cx);
+            }
         }
     }
 
     fn cursor(&self, _area: Rect, editor: &Editor) -> (Option<Position>, CursorKind) {
+        if editor.tree.try_get(editor.tree.focus).is_none() {
+            return (None, CursorKind::Hidden);
+        }
         match editor.cursor() {
             // all block cursors are drawn manually
             (pos, CursorKind::Block) => {
