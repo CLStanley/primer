@@ -109,8 +109,9 @@ impl Component for WorkspaceDialog {
     }
 
     fn render(&mut self, area: Rect, surface: &mut Buffer, cx: &mut Context) {
-        let leaving_rows = self.leaving.as_ref().map_or(0, |(_, named)| 2 + usize::from(*named) + usize::from(self.shows_terminal_warning()) + 2);
-        let height = (3 + leaving_rows + usize::from(self.opening.is_some()) * 2) as u16;
+        // Two border rows, three action/footer rows, and every section row.
+        let leaving_rows = self.leaving.as_ref().map_or(0, |_| 3 + self.decisions().len() + usize::from(self.shows_terminal_warning()));
+        let height = (5 + leaving_rows + usize::from(self.opening.is_some()) * 2) as u16;
         let width = area.width.saturating_sub(4).min(72);
         if width < 24 || area.height < height { return; }
         let popup = Rect::new(area.x + (area.width - width) / 2,
