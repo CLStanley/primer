@@ -3739,8 +3739,15 @@ fn current_workspace_ref(editor: &Editor) -> anyhow::Result<Option<crate::projec
 fn workspace_changed(editor: &Editor, compositor: &mut Compositor,
     identity: &crate::projects::sessions::ProjectIdentity, workspace: &crate::projects::sessions::WorkspaceId,
     root: &Path) -> bool {
-    use crate::projects::{sessions::SessionStore, workspace};
+    use crate::projects::sessions::SessionStore;
     let store = SessionStore::read(&SessionStore::default_path().unwrap_or_default()).unwrap_or_default();
+    workspace_changed_in_store(editor, compositor, identity, workspace, root, &store)
+}
+
+fn workspace_changed_in_store(editor: &Editor, compositor: &mut Compositor,
+    identity: &crate::projects::sessions::ProjectIdentity, workspace: &crate::projects::sessions::WorkspaceId,
+    root: &Path, store: &crate::projects::sessions::SessionStore) -> bool {
+    use crate::projects::workspace;
     match workspace::capture_live(editor, compositor, identity, workspace, root) {
         Ok(snapshot) => workspace::has_changed(&snapshot, store.get_workspace(identity, workspace)),
         Err(_) => true,
@@ -4155,9 +4162,9 @@ fn project_session_picker(editor: &mut helix_view::Editor, compositor: &mut crat
         let store = SessionStore::read(&path)?;
         let identity = workspace_identity(&project.root)?;
         let incoming = store.default_workspace(&identity).cloned();
-        Ok((path, incoming, identity))
+        Ok((path, incoming, identity, store))
     })();
-    let (path, incoming, target_identity) = match result {
+    let (path, incoming, target_identity, store) = match result {
         Ok(value) => value,
         Err(error) => { editor.set_error(format!("Could not read project sessions: {error}")); return; }
     };
@@ -4174,12 +4181,12 @@ fn project_session_picker(editor: &mut helix_view::Editor, compositor: &mut crat
             (Some(identity), Some(workspace), Some(root)) => Some((identity.clone(), workspace.clone(), root.to_path_buf())),
             _ => None,
         },
-        incoming: incoming.clone().map(|snapshot| (snapshot, project.root.clone())),
         target: incoming.as_ref().map(|snapshot| WorkspaceRef::new(target_identity.clone(), snapshot.workspace.clone())),
+        incoming: incoming.map(|snapshot| (snapshot, project.root.clone())),
         outcome: TransitionOutcome::ActivateProject { root: project.root.clone(), name: project.name.clone() },
     };
     let changed = match request.outgoing.as_ref() {
-        Some((identity, workspace, root)) => workspace_changed(editor, compositor, identity, workspace, root),
+        Some((identity, workspace, root)) => workspace_changed_in_store(editor, compositor, identity, workspace, root, &store),
         None => false,
     };
     if !changed {
@@ -4234,7 +4241,7 @@ fn workspace_action(compositor: &mut Compositor, store_path: PathBuf,
                             outcome: TransitionOutcome::SwitchWorkspace,
                         };
                         let changed = request.outgoing.as_ref().is_some_and(|(identity, workspace, root)| {
-                            workspace_changed(editor, compositor, identity, workspace, root)
+                            workspace_changed_in_store(editor, compositor, identity, workspace, root, &store)
                         });
                         if !changed {
                             run_workspace_transition(editor, compositor, request, crate::projects::workspace::WorkspaceSave::Skip);
