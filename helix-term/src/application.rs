@@ -267,6 +267,12 @@ impl Application {
     }
 
     async fn render(&mut self) {
+        // A workspace quit callback can close the final view before the event
+        // loop checks its exit condition. Never render a closed editor.
+        if self.editor.should_close() {
+            return;
+        }
+
         if self.editor.active_project_root.as_ref().is_some_and(|root| !root.is_dir()) {
             self.editor.clear_project_context();
             self.editor.set_error("Active project directory is unavailable; project context cleared");
