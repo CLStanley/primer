@@ -437,7 +437,9 @@ pub fn restore_ordered(
 ) -> Result<()> {
     use helix_view::{editor::Action, view::ViewPosition};
     use helix_core::{Range, Selection};
+    let validation_started = std::time::Instant::now();
     let paths = validate(snapshot, mounted_root)?;
+    log::debug!("Workspace restore validation: {:?}", validation_started.elapsed());
     fn apply_state(editor: &mut helix_view::Editor, id: helix_view::DocumentId, view_id: helix_view::ViewId, saved: &DocumentSnapshot) {
         if let Some(doc) = editor.document_mut(id) {
             let len = doc.text().len_chars();
@@ -470,14 +472,20 @@ pub fn restore_ordered(
     for entry in order {
         let index = match entry {
             BufferOrder::Terminal(index) => {
-                if index < terminal_count { terminals[index] = attach(editor, index); }
+                if index < terminal_count {
+                    let started = std::time::Instant::now();
+                    terminals[index] = attach(editor, index);
+                    log::debug!("Workspace restore terminal {index}: {:?}", started.elapsed());
+                }
                 continue;
             }
             BufferOrder::Document(index) => index,
         };
         let (path, saved) = (&paths[index], &snapshot.documents[index]);
         let action = if editor.tree.is_empty() { Action::VerticalSplit } else { Action::Load };
+        let started = std::time::Instant::now();
         let id = editor.open(path, action)?;
+        log::debug!("Workspace restore document {index}: {:?}", started.elapsed());
         ids.insert(saved.path.clone(), id);
         let view_id = editor.tree.focus;
         apply_state(editor, id, view_id, saved);
@@ -553,6 +561,7 @@ pub fn restore_ordered(
             _ => Some(layout.clone()),
         }
     }
+    let layout_started = std::time::Instant::now();
     let layout = snapshot.layout.as_ref().and_then(|layout| available_layout(layout, &terminals));
     if let Some(layout) = &layout {
         let mut focused = None;
@@ -573,6 +582,7 @@ pub fn restore_ordered(
     } else if let Some(id) = active_id {
         editor.switch(id, Action::Replace);
     }
+    log::debug!("Workspace restore layout: {:?}", layout_started.elapsed());
     Ok(())
 }
 
