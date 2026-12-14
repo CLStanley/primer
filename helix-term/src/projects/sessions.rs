@@ -468,11 +468,6 @@ pub fn restore_ordered(
     for index in 0..terminal_count {
         if !order.contains(&BufferOrder::Terminal(index)) { order.push(BufferOrder::Terminal(index)); }
     }
-    // Warm only the syntax configurations needed by saved file types.
-    // Documents and their editor configuration remain on the editor thread.
-    let started = std::time::Instant::now();
-    editor.syn_loader.load().warm_syntax_for_paths(&paths);
-    log::debug!("Workspace restore syntax preparation: {:?}", started.elapsed());
     let mut terminals = vec![None; terminal_count];
     for entry in order {
         let index = match entry {
