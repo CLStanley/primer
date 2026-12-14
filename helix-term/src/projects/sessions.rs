@@ -202,7 +202,7 @@ impl SessionStore {
 
     /// The single optional default workspace of a project.
     pub fn default_workspace(&self, project: &ProjectIdentity) -> Option<&WorkspaceSnapshot> {
-        self.workspaces(project).into_iter().find(|session| session.is_default)
+        self.sessions.iter().find(|session| &session.project == project && session.is_default)
     }
 
     /// Replace the workspace with the same identity. A default snapshot clears
@@ -252,7 +252,12 @@ impl SessionStore {
         let parent = path.parent().context("Session store has no parent directory")?;
         fs::create_dir_all(parent)?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer_pretty(temporary.as_file_mut(), self)?;
+        {
+            use std::io::Write;
+            let mut writer = io::BufWriter::new(temporary.as_file_mut());
+            serde_json::to_writer_pretty(&mut writer, self)?;
+            writer.flush()?;
+        }
         temporary.as_file().sync_all()?;
         temporary.persist(path).context("Replacing project session store")?;
         Ok(())
