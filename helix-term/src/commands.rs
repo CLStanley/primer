@@ -3804,10 +3804,13 @@ pub fn apply_transition_outcome(editor: &mut Editor, compositor: &mut Compositor
             }
         }
     }
-    // Opening without a saved workspace lands on the dashboard.
+    // Replace the previous dashboard only after a successful transition.
+    // Restored workspaces must expose their editor panes immediately.
+    compositor.remove_type::<ui::dashboard::Dashboard>();
     if request.incoming.is_none() {
         compositor.push(Box::new(ui::dashboard::Dashboard::new()));
     }
+    compositor.need_full_redraw();
 }
 
 /// Run the guarded transition and apply its outcome on success. The caller
