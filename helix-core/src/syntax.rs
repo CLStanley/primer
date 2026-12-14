@@ -396,6 +396,37 @@ impl Loader {
             })
     }
 
+    /// Populate the existing synchronized syntax cache for distinct file languages.
+    /// No editor or document state crosses the worker boundary.
+    pub fn warm_syntax_for_paths(&self, paths: &[std::path::PathBuf]) {
+        let mut languages = Vec::new();
+        for path in paths {
+            if let Some(lang) = self.language_for_filename(path) {
+                if !languages.contains(&lang) && self.language(lang).syntax.get().is_none() {
+                    languages.push(lang);
+                }
+            }
+        }
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+        if workers < 2 || languages.len() < 2 {
+            return;
+        }
+        std::thread::scope(|scope| {
+            for batch in languages.chunks(workers) {
+                let handles: Vec<_> = batch.iter().map(|&lang| {
+                    std::thread::Builder::new().spawn_scoped(scope, move || {
+                        self.language(lang).syntax_config(self);
+                    })
+                }).collect();
+                for handle in handles.into_iter().flatten() {
+                    if handle.join().is_err() {
+                        log::warn!("Syntax preparation worker panicked; normal opening will retry");
+                    }
+                }
+            }
+        });
+    }
+
     pub fn language_for_shebang(&self, text: RopeSlice) -> Option<Language> {
         // NOTE: this is slightly different than the one for injection markers in tree-house. It
         // is anchored at the beginning.
