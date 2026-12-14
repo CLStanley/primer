@@ -1110,7 +1110,7 @@ fn request_workspace_quit(editor: &mut Editor, compositor: &mut Compositor, forc
         close_all_views(editor);
         return Ok(());
     }
-    let workspace = pending.as_ref().map(|(_, _, workspace, _)| workspace.clone());
+    let workspace = super::active_workspace_id(editor);
     let name = pending.as_ref().map(|_| editor.active_workspace_name.clone()
         .or_else(|| editor.active_project_name.clone())
         .unwrap_or_else(|| "current project".into()));
