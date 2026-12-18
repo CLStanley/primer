@@ -98,6 +98,19 @@ impl PtyProcess {
             .context("failed to resize terminal")
     }
 
+    /// Read the direct child shell's current directory without sending input.
+    /// Linux exposes this through procfs; other platforms use the caller's fallback.
+    pub fn working_directory(&self) -> Option<std::path::PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            let pid = self.child.process_id()?;
+            let path = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+            (path.is_absolute() && path.is_dir()).then_some(path)
+        }
+        #[cfg(not(target_os = "linux"))]
+        { None }
+    }
+
     /// Nonblocking child status check. A running process returns None.
     pub fn try_wait(&mut self) -> Result<Option<portable_pty::ExitStatus>> {
         self.child.try_wait().context("failed to query terminal process")

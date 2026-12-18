@@ -140,6 +140,8 @@ fn quit(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow
             CloseError::DoesNotExist => anyhow::anyhow!("Buffer no longer exists"),
             CloseError::SaveError(err) => err,
         })?;
+    } else if cx.editor.tree.views().count() == 1 {
+        return quit_all_impl(cx, false);
     } else {
         cx.editor.close(view!(cx.editor).id);
     }
@@ -153,6 +155,7 @@ fn force_quit(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> 
     }
 
     cx.block_try_flush_writes()?;
+    if cx.editor.tree.views().count() == 1 { return quit_all_impl(cx, true); }
     cx.editor.close(view!(cx.editor).id);
 
     Ok(())
@@ -1073,12 +1076,60 @@ fn quit_all_impl(cx: &mut compositor::Context, force: bool) -> anyhow::Result<()
         buffers_remaining_impl(cx.editor)?;
     }
 
-    // close all views
-    let views: Vec<_> = cx.editor.tree.views().map(|(view, _)| view.id).collect();
-    for view_id in views {
-        cx.editor.close(view_id);
-    }
+    cx.jobs.callback(async move {
+        Ok(job::Callback::EditorCompositor(Box::new(move |editor, compositor| {
+            if let Err(error) = request_workspace_quit(editor, compositor, force) {
+                editor.set_error(format!("Cannot quit: {error:#}"));
+            }
+        })))
+    });
+    Ok(())
+}
 
+fn close_all_views(editor: &mut Editor) {
+    let views: Vec<_> = editor.tree.views().map(|(view, _)| view.id).collect();
+    for view_id in views { editor.close(view_id); }
+}
+
+fn request_workspace_quit(editor: &mut Editor, compositor: &mut Compositor, force: bool) -> anyhow::Result<()> {
+    use crate::projects::{sessions::SessionStore, workspace};
+    if !force { buffers_remaining_impl(editor)?; }
+    anyhow::ensure!(editor.write_count == 0, "Wait for pending document writes");
+    let root = editor.active_project_root.clone();
+    let pending = if let Some(root) = &root {
+        let identity = super::workspace_identity(root)?;
+        let workspace = super::active_workspace_id(editor).ok_or_else(|| anyhow::anyhow!("Active workspace has no identity"))?;
+        let path = SessionStore::default_path()?;
+        let store = SessionStore::read(&path)?;
+        let snapshot = workspace::capture_live(editor, compositor, &identity, &workspace, root)?;
+        workspace::has_changed(&snapshot, store.get_workspace(&identity, &workspace))
+            .then_some((path, identity, workspace, snapshot))
+    } else { None };
+    let live = compositor.has_live_terminals();
+    if pending.is_none() && !live {
+        close_all_views(editor);
+        return Ok(());
+    }
+    let workspace = super::active_workspace_id(editor);
+    let name = pending.as_ref().map(|_| editor.active_workspace_name.clone()
+        .or_else(|| editor.active_project_name.clone())
+        .unwrap_or_else(|| "current project".into()));
+    compositor.push(Box::new(crate::ui::workspace_dialog::QuitWorkspaceDialog::new(name, live, move |editor, save| {
+        let result = (|| -> anyhow::Result<()> {
+            anyhow::ensure!(editor.active_project_root == root, "Active project changed; retry quit");
+            anyhow::ensure!(super::active_workspace_id(editor).as_ref() == workspace.as_ref(), "Active workspace changed; retry quit");
+            anyhow::ensure!(editor.write_count == 0, "Wait for pending document writes");
+            if !force { buffers_remaining_impl(editor)?; }
+            if save {
+                if let Some((path, identity, workspace, snapshot)) = pending {
+                    workspace::persist(&identity, &workspace, &workspace::WorkspaceSave::Update, snapshot, &path)?;
+                }
+            }
+            close_all_views(editor);
+            Ok(())
+        })();
+        if let Err(error) = result { editor.set_error(format!("Cannot quit: {error:#}")); }
+    })));
     Ok(())
 }
 
@@ -3062,11 +3113,17 @@ fn open_terminal_program(
     }
 
     let directory = cx.editor.active_project_root.clone().unwrap_or_else(|| current_workspace(cx));
+    let owner = super::current_workspace_ref(cx.editor)?;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_owned());
     let executable = program.unwrap_or(&shell).to_owned();
     cx.jobs.callback(async move {
         Ok(job::Callback::EditorCompositor(Box::new(
             move |editor: &mut Editor, compositor: &mut Compositor| {
+                match super::current_workspace_ref(editor) {
+                    Ok(current) if current == owner => {},
+                    _ => { editor.set_error("Project changed before terminal launch; retry"); return; }
+                }
+                let mut launch_directory = directory.clone();
                 let mut executable = executable;
                 let mut directory = directory;
                 let mut arguments: Vec<String> = Vec::new();
@@ -3090,6 +3147,7 @@ fn open_terminal_program(
                                     return;
                                 }
                             }
+                            launch_directory = std::path::PathBuf::from(&path);
                             executable = "ssh".to_owned();
                             directory = std::env::temp_dir();
                         }
@@ -3110,7 +3168,7 @@ fn open_terminal_program(
                         let shell_name = std::path::Path::new(&executable).file_name().and_then(|name| name.to_str()).unwrap_or("terminal");
                         let number = editor.terminal_names.len() + 1;
                         editor.terminal_names.insert(id, format!("{shell_name} {number}"));
-                        compositor.push(Box::new(crate::ui::terminal::TerminalView::new(terminal, id)));
+                        compositor.push(Box::new(crate::ui::terminal::TerminalView::new(terminal, id).with_workspace(owner, launch_directory)));
                     },
                     Err(err) => editor.set_error(format!("Unable to open terminal: {err}")),
                 }
@@ -3305,8 +3363,7 @@ pub(crate) fn ssh_change_directory(cx: &mut compositor::Context, input: String) 
             Ok(Ok((directory, path))) => job::dispatch(move |editor, compositor| {
                 let cleared = editor.active_project_root.as_ref().is_some_and(|root| !directory.starts_with(root) && !root.starts_with(&directory));
                 if cleared {
-                    editor.active_project_root = None;
-                    editor.active_project_name = None;
+                    editor.clear_project_context();
                 }
                 let message = if cleared { format!("{path} — active project cleared") } else { path };
                 ui::notification::show_operation(compositor, None, Severity::Success, "Remote directory changed", message, false);
@@ -3343,12 +3400,10 @@ pub(crate) fn ssh_disconnect_dashboard(cx: &mut compositor::Context) {
         // Keep the dashboard transition serialized with editor actions. Never force unmount.
         registry.disconnect(&location)?;
         *active = None;
-        cx.editor.active_project_root = None;
-        cx.editor.active_project_name = None;
+        cx.editor.clear_project_context();
         if let Ok(mut saved) = suspended_local_project().lock() {
-            if let Some((root, name)) = saved.take() {
-                cx.editor.active_project_root = root;
-                cx.editor.active_project_name = name;
+            if let Some(context) = saved.take() {
+                cx.editor.set_project_context(context);
             }
         }
         if let Ok(mut directory) = remote_directory().lock() { directory.clear(); }
@@ -3406,8 +3461,8 @@ pub(crate) fn ssh_connect_location(cx: &mut compositor::Context, location: crate
 }
 
 #[cfg(target_os = "linux")]
-fn suspended_local_project() -> &'static std::sync::Mutex<Option<(Option<PathBuf>, Option<String>)>> {
-    static PROJECT: std::sync::Mutex<Option<(Option<PathBuf>, Option<String>)>> = std::sync::Mutex::new(None);
+fn suspended_local_project() -> &'static std::sync::Mutex<Option<helix_view::ProjectContext>> {
+    static PROJECT: std::sync::Mutex<Option<helix_view::ProjectContext>> = std::sync::Mutex::new(None);
     &PROJECT
 }
 
@@ -3529,12 +3584,10 @@ pub(crate) async fn ssh_connection_job(location: crate::remote::registry::Remote
                                 }
                                 Err(restore) => {
                                     *active = None;
-                                    editor.active_project_root = None;
-                                    editor.active_project_name = None;
+                                    editor.clear_project_context();
                                     if let Ok(mut saved) = suspended_local_project().lock() {
-                                        if let Some((root, name)) = saved.take() {
-                                            editor.active_project_root = root;
-                                            editor.active_project_name = name;
+                                        if let Some(context) = saved.take() {
+                                            editor.set_project_context(context);
                                         }
                                     }
                                     if let Ok(mut directory) = remote_directory().lock() { directory.clear(); }
@@ -3543,8 +3596,7 @@ pub(crate) async fn ssh_connection_job(location: crate::remote::registry::Remote
                             }
                         }
                         *active = Some(target);
-                        editor.active_project_root = None;
-                        editor.active_project_name = None;
+                        editor.clear_project_context();
                         if let Ok(mut directory) = remote_directory().lock() { directory.clear(); }
                         Ok(())
                     })();
@@ -3581,12 +3633,11 @@ pub(crate) async fn ssh_connection_job(location: crate::remote::registry::Remote
                     if let Ok(mut active) = active_remote().lock() {
                         if active.is_none() {
                             if let Ok(mut saved) = suspended_local_project().lock() {
-                                *saved = Some((editor.active_project_root.take(), editor.active_project_name.take()));
+                                *saved = Some(editor.project_context());
                             }
                         }
                         if active.as_ref() != Some(&location) {
-                            editor.active_project_root = None;
-                            editor.active_project_name = None;
+                            editor.clear_project_context();
                             if let Ok(mut directory) = remote_directory().lock() { directory.clear(); }
                         }
                         *active = Some(location);
@@ -3594,6 +3645,9 @@ pub(crate) async fn ssh_connection_job(location: crate::remote::registry::Remote
                     if let Some(project) = project {
                         editor.active_project_root = Some(project.root);
                         editor.active_project_name = Some(project.name);
+                        // Remote activation does not transition workspaces; start a clean unnamed one.
+                        editor.active_workspace = Some(crate::projects::sessions::WorkspaceId::new().to_string());
+                        editor.active_workspace_name = None;
                     }
                     editor.set_status("Remote filesystem mounted");
                     ui::notification::show_operation(compositor, Some("ssh-connect"), ui::notification::Severity::Success, "SSH connected", if save_host && save_error.is_none() { "Remote filesystem mounted; host saved" } else { "Remote filesystem mounted" }, false);

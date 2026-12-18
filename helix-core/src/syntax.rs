@@ -70,13 +70,18 @@ impl LanguageData {
     ) -> Result<Option<SyntaxConfig>> {
         let name = &config.language_id;
         let parser_name = config.grammar.as_deref().unwrap_or(name);
+        let started = std::time::Instant::now();
         let Some(grammar) = get_language(parser_name)? else {
             log::info!("Skipping syntax config for '{name}' because the parser's shared library does not exist");
             return Ok(None);
         };
+        log::debug!("Syntax init {name}: grammar {:?}", started.elapsed());
+        let started = std::time::Instant::now();
         let highlight_query_text = read_query(name, "highlights.scm");
         let injection_query_text = read_query(name, "injections.scm");
         let local_query_text = read_query(name, "locals.scm");
+        log::debug!("Syntax init {name}: query read {:?}", started.elapsed());
+        let started = std::time::Instant::now();
         let config = SyntaxConfig::new(
             grammar,
             &highlight_query_text,
@@ -85,7 +90,10 @@ impl LanguageData {
         )
         .with_context(|| format!("Failed to compile highlights for '{name}'"))?;
 
+        log::debug!("Syntax init {name}: query compile {:?}", started.elapsed());
+        let started = std::time::Instant::now();
         reconfigure_highlights(&config, &loader.scopes());
+        log::debug!("Syntax init {name}: highlight configuration {:?}", started.elapsed());
 
         Ok(Some(config))
     }
@@ -519,7 +527,9 @@ const PARSE_TIMEOUT: Duration = Duration::from_millis(500); // half a second is 
 
 impl Syntax {
     pub fn new(source: RopeSlice, language: Language, loader: &Loader) -> Result<Self, Error> {
+        let started = std::time::Instant::now();
         let inner = tree_house::Syntax::new(source, language, PARSE_TIMEOUT, loader)?;
+        log::debug!("Syntax init {}: total parse and configuration {:?}", loader.language(language).config().language_id, started.elapsed());
         Ok(Self { inner })
     }
 

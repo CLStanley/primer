@@ -248,6 +248,7 @@ impl Application {
             signal::SIGUSR1,
             signal::SIGTERM,
             signal::SIGINT,
+            signal::SIGHUP,
         ])
         .context("build signal handler")?;
 
@@ -266,9 +267,14 @@ impl Application {
     }
 
     async fn render(&mut self) {
+        // A workspace quit callback can close the final view before the event
+        // loop checks its exit condition. Never render a closed editor.
+        if self.editor.should_close() {
+            return;
+        }
+
         if self.editor.active_project_root.as_ref().is_some_and(|root| !root.is_dir()) {
-            self.editor.active_project_root = None;
-            self.editor.active_project_name = None;
+            self.editor.clear_project_context();
             self.editor.set_error("Active project directory is unavailable; project context cleared");
         }
         if self.compositor.full_redraw {
@@ -330,8 +336,9 @@ impl Application {
             tokio::select! {
                 biased;
 
-                _ = tokio::time::sleep(std::time::Duration::from_millis(33)), if self.compositor.find::<ui::terminal::TerminalView>().is_some() => {
-                    // Poll PTY output while a terminal is visible, even without key input.
+                _ = tokio::time::sleep(std::time::Duration::from_millis(33)), if self.compositor.has_live_terminals() => {
+                    // Drain hidden and parked PTYs as well as visible terminals.
+                    self.compositor.poll_terminal_output();
                     self.render().await;
                 }
                 Some(signal) = self.signals.next() => {
@@ -339,8 +346,16 @@ impl Application {
                         return false;
                     };
                 }
-                Some(event) = input_stream.next() => {
-                    self.handle_terminal_events(event).await;
+                event = input_stream.next() => {
+                    match event {
+                        Some(Ok(event)) => self.handle_terminal_events(Ok(event)).await,
+                        Some(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => {},
+                        Some(Err(error)) => {
+                            log::warn!("Terminal input disconnected: {error}");
+                            return false;
+                        }
+                        None => return false,
+                    }
                 }
                 Some(callback) = self.jobs.callbacks.recv() => {
                     if let Some(job) = self.jobs.handle_callback(&mut self.editor, &mut self.compositor, Ok(Some(callback))) {
@@ -582,8 +597,10 @@ impl Application {
                 self.refresh_config();
                 self.render().await;
             }
-            signal::SIGTERM | signal::SIGINT => {
-                self.restore_term().unwrap();
+            signal::SIGTERM | signal::SIGINT | signal::SIGHUP => {
+                // No interactive prompt is safe after a terminal hangup.
+                // Preserve the last explicitly saved workspace.
+                log::info!("External shutdown signal: {signal}");
                 return false;
             }
             _ => unreachable!(),
@@ -1345,7 +1362,9 @@ impl Application {
 
         let close_errs = self.close().await;
 
-        self.restore_term()?;
+        if let Err(error) = self.restore_term() {
+            log::warn!("Could not restore outer terminal during shutdown: {error}");
+        }
 
         for err in close_errs {
             self.editor.exit_code = 1;
@@ -1375,6 +1394,7 @@ impl Application {
             errs.push(err);
         }
 
+        self.compositor.shutdown_terminals();
         self.editor.close_language_servers(None).await;
 
         errs

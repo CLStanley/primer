@@ -19,6 +19,7 @@ pub enum DashboardAction {
     AddProject,
     ForgetProject,
     ClearProject,
+    ClearSavedWorkspace,
     Help,
     NewFile,
     Quit,
@@ -52,6 +53,7 @@ impl Dashboard {
                 DashboardAction::AddProject,
                 DashboardAction::ForgetProject,
                 DashboardAction::ClearProject,
+                DashboardAction::ClearSavedWorkspace,
                 DashboardAction::Help,
                 DashboardAction::Quit,
                 DashboardAction::Terminal,
@@ -67,7 +69,7 @@ impl Dashboard {
         let selected = self.selected_action();
         let mut actions = Self::new().actions;
         actions.retain(|action| match action {
-            DashboardAction::OpenProject | DashboardAction::AddProject | DashboardAction::ForgetProject | DashboardAction::ClearProject => features.projects,
+            DashboardAction::OpenProject | DashboardAction::AddProject | DashboardAction::ForgetProject | DashboardAction::ClearProject | DashboardAction::ClearSavedWorkspace => features.projects,
             DashboardAction::FindNotes | DashboardAction::NewNote | DashboardAction::DailyNote | DashboardAction::Agenda => features.notes,
             DashboardAction::RemoteConnect | DashboardAction::RemoteConnections | DashboardAction::RemoteBrowse | DashboardAction::RemoteDisconnect | DashboardAction::RemoteDirectory => features.remote_ssh && cfg!(target_os = "linux"),
             _ => true,
@@ -108,7 +110,7 @@ impl Dashboard {
                 | DashboardAction::NewNote
                 | DashboardAction::DailyNote
                 | DashboardAction::Agenda => [DashboardAction::OpenProject, DashboardAction::RemoteConnect, DashboardAction::Quit].into_iter().find(|action| self.actions.contains(action)).unwrap_or(DashboardAction::FindFile),
-                DashboardAction::OpenProject | DashboardAction::AddProject | DashboardAction::ForgetProject | DashboardAction::ClearProject | DashboardAction::RemoteConnect | DashboardAction::RemoteConnections | DashboardAction::RemoteBrowse | DashboardAction::RemoteDisconnect | DashboardAction::RemoteDirectory => DashboardAction::FindFile,
+                DashboardAction::OpenProject | DashboardAction::AddProject | DashboardAction::ForgetProject | DashboardAction::ClearProject | DashboardAction::ClearSavedWorkspace | DashboardAction::RemoteConnect | DashboardAction::RemoteConnections | DashboardAction::RemoteBrowse | DashboardAction::RemoteDisconnect | DashboardAction::RemoteDirectory => DashboardAction::FindFile,
                 DashboardAction::Terminal | DashboardAction::Help | DashboardAction::Quit => {
                     let footer: Vec<_> = [DashboardAction::Terminal, DashboardAction::Help, DashboardAction::Quit].into_iter().filter(|action| self.actions.contains(action)).collect();
                     let i = footer.iter().position(|a| *a == current).unwrap_or(0);
@@ -137,8 +139,8 @@ impl Dashboard {
                     DashboardAction::Help,
                     DashboardAction::Terminal,
                 ],
-                DashboardAction::OpenProject | DashboardAction::AddProject | DashboardAction::ForgetProject | DashboardAction::ClearProject | DashboardAction::RemoteConnect | DashboardAction::RemoteConnections | DashboardAction::RemoteBrowse | DashboardAction::RemoteDisconnect | DashboardAction::RemoteDirectory | DashboardAction::Quit => {
-                    &[DashboardAction::OpenProject, DashboardAction::AddProject, DashboardAction::ForgetProject, DashboardAction::ClearProject, DashboardAction::RemoteConnect, DashboardAction::RemoteConnections, DashboardAction::RemoteBrowse, DashboardAction::RemoteDisconnect, DashboardAction::RemoteDirectory, DashboardAction::Quit]
+                DashboardAction::OpenProject | DashboardAction::AddProject | DashboardAction::ForgetProject | DashboardAction::ClearProject | DashboardAction::ClearSavedWorkspace | DashboardAction::RemoteConnect | DashboardAction::RemoteConnections | DashboardAction::RemoteBrowse | DashboardAction::RemoteDisconnect | DashboardAction::RemoteDirectory | DashboardAction::Quit => {
+                    &[DashboardAction::OpenProject, DashboardAction::AddProject, DashboardAction::ForgetProject, DashboardAction::ClearProject, DashboardAction::ClearSavedWorkspace, DashboardAction::RemoteConnect, DashboardAction::RemoteConnections, DashboardAction::RemoteBrowse, DashboardAction::RemoteDisconnect, DashboardAction::RemoteDirectory, DashboardAction::Quit]
                 }
             };
             let column: Vec<_> = column.iter().copied().filter(|action| self.actions.contains(action)).collect();
@@ -221,6 +223,7 @@ impl Component for Dashboard {
             | key!('b')
             | key!('x')
             | key!('c')
+            | key!('s')
             | key!('?')
             | key!('n')
             | key!('q')
@@ -242,6 +245,7 @@ impl Component for Dashboard {
                     key!('b') => Some(DashboardAction::AddProject),
                     key!('x') => Some(DashboardAction::ForgetProject),
                     key!('c') => Some(DashboardAction::ClearProject),
+                    key!('s') => Some(DashboardAction::ClearSavedWorkspace),
                     key!('?') => Some(DashboardAction::Help),
                     key!('n') => Some(DashboardAction::NewFile),
                     key!('q') => Some(DashboardAction::Quit),
@@ -347,6 +351,7 @@ impl Component for Dashboard {
                         Some(DashboardAction::AddProject) => MappableCommand::primer_project_register,
                         Some(DashboardAction::ForgetProject) => MappableCommand::primer_project_forget,
                         Some(DashboardAction::ClearProject) => MappableCommand::primer_project_clear,
+                        Some(DashboardAction::ClearSavedWorkspace) => MappableCommand::primer_project_clear_saved,
                         Some(DashboardAction::Help) => MappableCommand::command_palette,
                         Some(DashboardAction::NewFile) => return,
                         Some(DashboardAction::Terminal) => MappableCommand::Typable {

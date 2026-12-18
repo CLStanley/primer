@@ -52,3 +52,28 @@ Switching projects replaces the active project context rather than opening multi
 
 ## Implementation notes
 Audit the existing dashboard, keymaps, file picker, grep, Git working-directory resolution, terminal startup, and config/state paths before coding. Land changes in small independently testable commits. Run Rust formatting, targeted tests, and release build before merging.
+
+## Deferred reliability concerns
+These are known, accepted limitations of the current workspace and project-forget
+implementation. They are recorded here rather than fixed, because resolving them
+would require a broader transactional redesign that is out of scope for the
+current change.
+
+### Partial-transition recovery
+Workspace transitions (`projects::workspace::transition_with_terminals`) are not a
+single atomic transaction. The outgoing workspace is persisted before any PTY is
+detached, and detaching is followed by buffer cleanup and incoming restoration.
+Failure paths reattach parked terminals where they can, but this rollback is
+best-effort: an error or crash between persistence and the final restore can leave
+the persisted session store and the live editor in a mixed state. There is no
+general recovery or replay mechanism yet; a failed transition reports an error and
+leaves the state for the user to resolve rather than undoing earlier steps.
+
+### Multi-file project-forget persistence
+Forgetting a project updates two independent files: the project registry
+(`projects.toml`) and the session store (`sessions.json`). Each save is atomic on
+its own (temporary file plus rename), but the two are written sequentially and not
+as one transaction. A failure after one file is written but before the other can
+leave the registry and session store inconsistent — for example, the project still
+registered while its saved workspaces have been cleared. Reconciling the two files
+after a partial forget is deferred.

@@ -318,6 +318,8 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
                 "a" => primer_project_register,
                 "c" => primer_project_clear,
                 "f" => primer_project_forget,
+                "s" => primer_project_clear_saved,
+                "w" => primer_workspace_picker,
             },
             "j" => jumplist_picker,
             "s" => { "Search"
